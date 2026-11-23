@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { Definition, type Preview } from "./rpc.ts"
-import { fileFor, promptFor } from "./prompt.ts"
+import { promptFor } from "./prompt.ts"
 
 type Captured = { kind: string; model: string; parts: string[] }
 
@@ -12,13 +12,10 @@ export default Plugin.define({
 
     const hook = (kind: string) =>
       async (event: SessionHooks["context"]) => {
-        const file = fileFor(event.model.id)
-        if (file) {
-          const agent = await ctx.agent.get({ agentID: event.agent })
-          const text = await promptFor(event.model.id, agent.data.system)
-          const first = event.system[0]
-          if (text && first) event.system[0] = { ...first, text }
-        }
+        const agent = await ctx.agent.get({ agentID: event.agent })
+        const text = await promptFor(event.model.id, agent.data.system)
+        const first = event.system[0]
+        if (text && first) event.system[0] = { ...first, text }
         captured.set(event.sessionID, {
           kind,
           model: `${event.model.providerID}/${event.model.id}`,
