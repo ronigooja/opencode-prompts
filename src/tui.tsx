@@ -189,9 +189,11 @@ export default Plugin.define({
                             )
                           }}
                         </For>
-                        <box paddingLeft={3}>
-                          <text fg={theme.text.muted} wrapMode="word">{part.text || "(empty)"}</text>
-                        </box>
+                        <Show when={!part.items?.length}>
+                          <box paddingLeft={3}>
+                            <text fg={theme.text.muted} wrapMode="word">{part.text || "(empty)"}</text>
+                          </box>
+                        </Show>
                       </Show>
                     </box>
                   )
