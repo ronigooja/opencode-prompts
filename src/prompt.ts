@@ -14,7 +14,7 @@ export const promptFor = async (modelID: string, agentSystem?: string) => {
     .sort((a, b) => b.name.length - a.name.length || a.name.localeCompare(b.name))
   for (const file of files) {
     const text = await readFile(path.join(dir, file.name), "utf8").then((value) => value.trim(), () => "")
-    if (text) return text
+    if (text) return { file: file.name, text }
   }
   return undefined
 }

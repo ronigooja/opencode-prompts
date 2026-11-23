@@ -1,8 +1,28 @@
 import { Plugin } from "@opencode/plugin/tui"
-import type { ScrollBoxRenderable } from "@opentui/core"
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { createSignal, For, Show } from "solid-js"
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { Definition } from "./rpc.ts"
+
+type Cursor = { part: number; item?: number }
+
+const sourceKinds = ["override", "default", "identity", "instructions", "agent", "plugin"] as const
+
+const sourceKind = (source: string) => {
+  if (source.startsWith("built-in")) return "default"
+  if (source === "model identity") return "identity"
+  if (source === "instructions") return "instructions"
+  if (source === "agent system") return "agent"
+  if (source === "plugin") return "plugin"
+  return "override"
+}
+
+const idOf = (cursor: Cursor) => (cursor.item === undefined ? `${cursor.part}` : `${cursor.part}.${cursor.item}`)
+const fmt = (value: number) => value.toLocaleString("en-US")
+const measure = (text: string) => {
+  const lines = text === "" ? 0 : text.split("\n").length
+  return `${fmt(text.length)} chars · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
+}
 
 export default Plugin.define({
   id: "ronigooja.prompts.tui",
@@ -28,41 +48,170 @@ export default Plugin.define({
       ctx.ui.dialog.show(() => {
         let scroll: ScrollBoxRenderable | undefined
         const dimensions = useTerminalDimensions()
-        const [selected, setSelected] = createSignal(0)
-        const [expanded, setExpanded] = createSignal(result.parts.map((_, index) => index === 0))
-        const move = (delta: number) => {
-          const next = Math.max(0, Math.min(result.parts.length - 1, selected() + delta))
-          setSelected(next)
-          scroll?.scrollChildIntoView(`prompt-part-${next}`)
+        const theme = ctx.theme.surface("dialog")
+        const [cursor, setCursor] = createSignal<Cursor>({ part: 0 })
+        const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set(["0"]))
+        const rows = createMemo(() =>
+          result.parts.flatMap((part, index) => {
+            const head: Cursor = { part: index }
+            if (!opened().has(idOf(head))) return [head]
+            return [head, ...(part.items ?? []).map((_, item) => ({ part: index, item }))]
+          }),
+        )
+        const total = result.parts.reduce((sum, part) => sum + part.text.length, 0)
+        const isSelected = (row: Cursor) => idOf(row) === idOf(cursor())
+        const ink = (row: Cursor, color: string) => (isSelected(row) ? theme.text.action.primary.focused : color)
+        const rowBg = (row: Cursor) => (isSelected(row) ? theme.background.action.primary.focused : undefined)
+        const badge = (source: string, row: Cursor) => {
+          if (isSelected(row)) return theme.text.action.primary.focused
+          const index = sourceKinds.indexOf(sourceKind(source))
+          return theme.categorical[index % theme.categorical.length][200]
         }
-        const toggle = () => setExpanded((items) => items.map((open, index) => index === selected() ? !open : open))
+        const move = (delta: number) => {
+          const list = rows()
+          const index = list.findIndex((row) => isSelected(row))
+          const next = list[Math.max(0, Math.min(list.length - 1, index + delta))]
+          setCursor(next)
+          scroll?.scrollChildIntoView(`prompt-row-${idOf(next)}`)
+        }
+        const toggle = (row: Cursor) => {
+          setOpened((set) => {
+            const next = new Set(set)
+            if (next.has(idOf(row))) next.delete(idOf(row))
+            else next.add(idOf(row))
+            return next
+          })
+          scroll?.scrollChildIntoView(`prompt-row-${idOf(row)}`)
+        }
+        const pick = (row: Cursor) => {
+          setCursor(row)
+          toggle(row)
+        }
+        const expandAll = () =>
+          setOpened(
+            new Set(
+              result.parts.flatMap((part, index) => [
+                idOf({ part: index }),
+                ...(part.items ?? []).map((_, item) => idOf({ part: index, item })),
+              ]),
+            ),
+          )
+        const collapseAll = () => {
+          setOpened(new Set<string>())
+          setCursor((current) => ({ part: current.part }))
+        }
+        const pageSize = () => Math.max(1, (scroll?.viewport.height || dimensions().height - 8) - 1)
         ctx.keymap.layer(() => ({
           mode: "modal",
           commands: [
             { bind: "up", run: () => move(-1) },
             { bind: "down", run: () => move(1) },
-            { bind: "return", run: toggle },
-            { bind: "space", run: toggle },
-            { bind: "a", run: () => setExpanded(result.parts.map(() => true)) },
-            { bind: "c", run: () => setExpanded(result.parts.map(() => false)) },
-            { bind: "pageup", run: () => scroll?.scrollBy(-Math.max(1, (scroll.viewport.height || dimensions().height - 8) - 1)) },
-            { bind: "pagedown", run: () => scroll?.scrollBy(Math.max(1, (scroll.viewport.height || dimensions().height - 8) - 1)) },
+            { bind: "return", run: () => toggle(cursor()) },
+            { bind: "space", run: () => toggle(cursor()) },
+            { bind: "a", run: expandAll },
+            { bind: "c", run: collapseAll },
+            { bind: "pageup", run: () => scroll?.scrollBy(-pageSize()) },
+            { bind: "pagedown", run: () => scroll?.scrollBy(pageSize()) },
             { bind: "home", run: () => scroll?.scrollTo(0) },
             { bind: "end", run: () => scroll?.scrollTo(scroll.scrollHeight) },
             { bind: "escape", run: () => ctx.ui.dialog.clear() },
           ],
         }))
+        const keys = [
+          ["↑↓", "move"],
+          ["Enter", "toggle"],
+          ["a", "all"],
+          ["c", "none"],
+          ["PgUp/Dn", "scroll"],
+          ["Esc", "close"],
+        ] as const
         return (
           <box padding={1} gap={1}>
-            <text>System prompt ({result.kind}, {result.model})</text>
-            <text>{result.parts.length} parts · {result.parts.reduce((sum, part) => sum + part.length, 0).toLocaleString()} chars</text>
-            <scrollbox ref={(element: ScrollBoxRenderable) => (scroll = element)} maxHeight={Math.max(10, dimensions().height - 10)} contentOptions={{ minHeight: 0 }}>
-              <For each={result.parts}>{(part, index) => <>
-                <text id={`prompt-part-${index()}`} bg={selected() === index() ? "#555555" : undefined}>{expanded()[index()] ? "▼" : "▶"} [{index()}] {part.length.toLocaleString()} chars · {part.split("\n").length.toLocaleString()} lines</text>
-                <Show when={expanded()[index()]}><box paddingLeft={2}><text wrapMode="word">{part}</text></box></Show>
-              </>}</For>
+            <box flexDirection="row" gap={1}>
+              <text wrapMode="none" flexShrink={0}>
+                <span style={{ fg: theme.background.base, bg: theme.hue.accent[500], attributes: TextAttributes.BOLD }}> {result.kind} </span>
+              </text>
+              <text fg={theme.text.base} wrapMode="none" truncate>{result.model}</text>
+              <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{result.parts.length} blocks · {fmt(total)} chars</text>
+            </box>
+            <scrollbox
+              ref={(element: ScrollBoxRenderable) => (scroll = element)}
+              maxHeight={Math.max(6, dimensions().height - 8)}
+              contentOptions={{ minHeight: 0 }}
+            >
+              <For each={result.parts}>
+                {(part, partIndex) => {
+                  const head = (): Cursor => ({ part: partIndex() })
+                  const headOpen = () => opened().has(idOf(head()))
+                  return (
+                    <box flexDirection="column" paddingBottom={1}>
+                      <box
+                        id={`prompt-row-${partIndex()}`}
+                        backgroundColor={rowBg(head())}
+                        onMouseUp={(event) => {
+                          event.stopPropagation()
+                          pick(head())
+                        }}
+                      >
+                        <text fg={ink(head(), theme.text.base)} wrapMode="none" truncate>
+                          {headOpen() ? "▼" : "▶"} [{partIndex()}]{" "}
+                          <span style={{ fg: badge(part.source, head()), attributes: TextAttributes.BOLD }}>{part.source}</span>{" "}
+                          <span style={{ fg: ink(head(), theme.text.muted) }}>{measure(part.text)}</span>
+                        </text>
+                      </box>
+                      <Show when={headOpen()}>
+                        <For each={part.items ?? []}>
+                          {(item, itemIndex) => {
+                            const row = (): Cursor => ({ part: partIndex(), item: itemIndex() })
+                            const itemOpen = () => opened().has(idOf(row()))
+                            return (
+                              <>
+                                <box
+                                  id={`prompt-row-${partIndex()}.${itemIndex()}`}
+                                  paddingLeft={2}
+                                  backgroundColor={rowBg(row())}
+                                  onMouseUp={(event) => {
+                                    event.stopPropagation()
+                                    pick(row())
+                                  }}
+                                >
+                                  <text fg={ink(row(), theme.text.base)} wrapMode="none" truncate>
+                                    {itemOpen() ? "▼" : "▶"} {item.key}{" "}
+                                    <span style={{ fg: ink(row(), theme.text.muted) }}>{measure(item.text)}</span>
+                                  </text>
+                                </box>
+                                <Show when={itemOpen()}>
+                                  <box paddingLeft={5}>
+                                    <text fg={theme.text.muted} wrapMode="word">{item.text || "(empty)"}</text>
+                                  </box>
+                                </Show>
+                              </>
+                            )
+                          }}
+                        </For>
+                        <box paddingLeft={3}>
+                          <text fg={theme.text.muted} wrapMode="word">{part.text || "(empty)"}</text>
+                        </box>
+                      </Show>
+                    </box>
+                  )
+                }}
+              </For>
             </scrollbox>
-            <text>↑/↓ select · Enter/Space toggle · a expand · c collapse · PgUp/PgDn scroll · Home/End · Esc close</text>
+            <text wrapMode="none" truncate>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> ↑↓ </span>
+              <span style={{ fg: theme.text.muted }}> move  </span>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> Enter </span>
+              <span style={{ fg: theme.text.muted }}> toggle  </span>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> a </span>
+              <span style={{ fg: theme.text.muted }}> all  </span>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> c </span>
+              <span style={{ fg: theme.text.muted }}> none  </span>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> PgUp/Dn </span>
+              <span style={{ fg: theme.text.muted }}> scroll  </span>
+              <span style={{ fg: theme.text.base, bg: theme.background.raised.high }}> Esc </span>
+              <span style={{ fg: theme.text.muted }}> close</span>
+            </text>
           </box>
         )
       })
