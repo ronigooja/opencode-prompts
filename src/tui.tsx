@@ -26,6 +26,7 @@ export default Plugin.define({
       await ctx.ui.dialog.alert({ title: `System prompt (${result.kind}, ${result.model})`, message: body })
     }
     return ctx.keymap.layer(() => ({
+      mode: "global",
       commands: [
         {
           id: "ronigooja.prompts.preview",
