@@ -24,7 +24,8 @@ export function previewParts(system: SessionHooks["context"]["system"], file?: s
 export default Plugin.define({
   id: "ronigooja.prompts",
   setup: async (ctx) => {
-    const captured = new Map<string, Captured>()
+    type Entry = Captured & { modelID: string; agentSystem?: string; base?: string }
+    const captured = new Map<string, Entry>()
 
     const hook = (kind: string) =>
       async (event: SessionHooks["context"]) => {
@@ -35,9 +36,38 @@ export default Plugin.define({
         captured.set(event.sessionID, {
           kind,
           model: `${event.model.providerID}/${event.model.id}`,
+          modelID: event.model.id,
+          agentSystem: agent.data.system,
+          base: first?.text,
           parts: previewParts(event.system, first && prompt ? prompt.file : undefined, agent.data.system),
         })
       }
+
+    // Re-read what can change between requests, so the preview is current when the command runs.
+    const refresh = async (sessionID: string, found: Entry): Promise<Captured["parts"]> => {
+      const parts = found.parts.map((part) => ({ ...part }))
+      if (parts[0]) {
+        const prompt = await promptFor(found.modelID, found.agentSystem)
+        parts[0] = {
+          ...parts[0],
+          text: prompt?.text ?? found.base ?? parts[0].text,
+          source: prompt ? `prompts/${prompt.file}` : found.agentSystem ? "agent system" : "built-in default",
+        }
+      }
+      const entries = await ctx.session.instructions.entry.list({ sessionID }).catch(() => undefined)
+      const index = parts.findIndex((part) => part.source === "instructions")
+      if (entries && index >= 0) {
+        const items = [...(parts[index].items ?? [])]
+        for (const entry of entries) {
+          const text = typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value)
+          const at = items.findIndex((item) => item.key === entry.key)
+          if (at >= 0) items[at] = { key: entry.key, text }
+          else items.push({ key: entry.key, text })
+        }
+        parts[index] = { ...parts[index], text: items.map((item) => item.text).join("\n\n"), items }
+      }
+      return parts
+    }
 
     await ctx.session.hook("context", hook("context"))
     await ctx.session.hook("compaction", hook("compaction"))
@@ -46,7 +76,7 @@ export default Plugin.define({
       preview: async (input): Promise<Preview> => {
         const found = captured.get(input.sessionID)
         if (!found) return { captured: false }
-        return { captured: true, ...found }
+        return { captured: true, kind: found.kind, model: found.model, parts: await refresh(input.sessionID, found) }
       },
     })
   },

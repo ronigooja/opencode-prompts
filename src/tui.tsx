@@ -50,7 +50,7 @@ export default Plugin.define({
         const dimensions = useTerminalDimensions()
         const theme = ctx.theme.surface("dialog")
         const [cursor, setCursor] = createSignal<Cursor>({ part: 0 })
-        const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set(["0"]))
+        const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set())
         const rows = createMemo(() =>
           result.parts.flatMap((part, index) => {
             const head: Cursor = { part: index }
