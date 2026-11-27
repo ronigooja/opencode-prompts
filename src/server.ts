@@ -2,8 +2,10 @@ import { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { Definition, type Preview } from "./rpc.ts"
 import { promptFor } from "./prompt.ts"
+import { captureInstructionSources, refreshInstructionSources } from "./instructions.ts"
 
 type Captured = Omit<Extract<Preview, { captured: true }>, "captured">
+const coreInstructions = "core/instructions"
 
 export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Captured["parts"] {
   return system.map((part, index) => {
@@ -24,7 +26,12 @@ export function previewParts(system: SessionHooks["context"]["system"], file?: s
 export default Plugin.define({
   id: "ronigooja.prompts",
   setup: async (ctx) => {
-    type Entry = Captured & { modelID: string; agentSystem?: string; base?: string }
+    type Entry = Captured & {
+      modelID: string
+      agentSystem?: string
+      base?: string
+      instructions?: { text: string; sources: ReturnType<typeof captureInstructionSources> }
+    }
     const captured = new Map<string, Entry>()
 
     const hook = (kind: string) =>
@@ -33,13 +40,20 @@ export default Plugin.define({
         const prompt = await promptFor(event.model.id, agent.data.system)
         const first = event.system[0]
         if (prompt && first) event.system[0] = { ...first, text: prompt.text }
+        const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agent.data.system)
+        const core = parts.find((part) => part.source === "instructions")?.items?.find((item) => item.key === coreInstructions)
+        const previous = captured.get(event.sessionID)?.instructions
         captured.set(event.sessionID, {
           kind,
           model: `${event.model.providerID}/${event.model.id}`,
           modelID: event.model.id,
           agentSystem: agent.data.system,
           base: first?.text,
-          parts: previewParts(event.system, first && prompt ? prompt.file : undefined, agent.data.system),
+          parts,
+          instructions: core && (previous?.text === core.text ? previous : {
+            text: core.text,
+            sources: captureInstructionSources(core.text),
+          }),
         })
       }
 
@@ -56,15 +70,24 @@ export default Plugin.define({
       }
       const entries = await ctx.session.instructions.entry.list({ sessionID }).catch(() => undefined)
       const index = parts.findIndex((part) => part.source === "instructions")
-      if (entries && index >= 0) {
-        const items = [...(parts[index].items ?? [])]
-        for (const entry of entries) {
+      if (index >= 0 && (found.instructions || entries?.length)) {
+        const part = parts[index]
+        let items = [...(part.items ?? [])]
+        if (found.instructions) {
+          const text = await refreshInstructionSources(await found.instructions.sources)
+          items = items.flatMap((item) => item.key === coreInstructions ? (text ? [{ ...item, text }] : []) : [item])
+        }
+        for (const entry of entries ?? []) {
+          if (entry.key === coreInstructions) continue
           const text = typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value)
           const at = items.findIndex((item) => item.key === entry.key)
           if (at >= 0) items[at] = { key: entry.key, text }
           else items.push({ key: entry.key, text })
         }
-        parts[index] = { ...parts[index], text: items.map((item) => item.text).join("\n\n"), items }
+        const text = part.items && part.text !== part.items.map((item) => item.text).join("\n\n")
+          ? part.text
+          : items.map((item) => item.text).join("\n\n")
+        parts[index] = { ...part, text, items }
       }
       return parts
     }

@@ -1,0 +1,54 @@
+import { readFile, stat } from "node:fs/promises"
+import path from "node:path"
+
+const header = "Instructions from: "
+const separator = "\n\n"
+type Source = { file: string; captured: string } | { captured: string }
+
+const readLocal = async (file: string) => {
+  try {
+    if ((await stat(file)).isFile()) return await readFile(file, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
+  }
+  return undefined
+}
+
+export async function captureInstructionSources(text: string): Promise<Source[]> {
+  const sources: Source[] = []
+  let rest = text
+  while (rest.startsWith(header)) {
+    const lineEnd = rest.indexOf("\n")
+    if (lineEnd < 0) break
+    const file = rest.slice(header.length, lineEnd)
+    if (!path.isAbsolute(file)) break
+    const body = rest.slice(lineEnd + 1)
+    if (!body.includes(`${separator}${header}`)) {
+      sources.push({ file, captured: rest })
+      return sources
+    }
+    // A header inside a file is just text. Advance only past an exact match of the preceding file.
+    const content = await readLocal(file)
+    if (typeof content !== "string" || !body.startsWith(content)) break
+    const end = lineEnd + 1 + content.length
+    if (end === rest.length) {
+      sources.push({ file, captured: rest })
+      return sources
+    }
+    if (!rest.startsWith(`${separator}${header}`, end)) break
+    sources.push({ file, captured: rest.slice(0, end) })
+    rest = rest.slice(end + separator.length)
+  }
+  return [...sources, { captured: rest }]
+}
+
+export async function refreshInstructionSources(sources: Source[]) {
+  const rendered = await Promise.all(sources.map(async (source) => {
+    if (!("file" in source)) return source.captured
+    const content = await readLocal(source.file)
+    if (content === null) return undefined
+    if (content === undefined) return source.captured
+    return `${header}${source.file}\n${content}`
+  }))
+  return rendered.filter((text) => text !== undefined).join(separator)
+}
