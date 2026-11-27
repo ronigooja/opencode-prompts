@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { Definition, type Preview } from "./rpc.ts"
 import { promptFor } from "./prompt.ts"
-import { captureInstructionSources, refreshInstructionSources } from "./instructions.ts"
+import { captureInstructionSources, localInstructions, refreshInstructionSources } from "./instructions.ts"
 
 type Captured = Omit<Extract<Preview, { captured: true }>, "captured">
 const coreInstructions = "core/instructions"
@@ -97,9 +97,33 @@ export default Plugin.define({
     await ctx.session.hook("generate", hook("generate"))
     await ctx.rpc.register(Definition, {
       preview: async (input): Promise<Preview> => {
-        const found = captured.get(input.sessionID)
-        if (!found) return { captured: false }
-        return { captured: true, kind: found.kind, model: found.model, parts: await refresh(input.sessionID, found) }
+        if (input.sessionID) {
+          const found = captured.get(input.sessionID)
+          if (found) return { captured: true, kind: found.kind, model: found.model, parts: await refresh(input.sessionID, found) }
+        }
+        const sessionID = input.sessionID
+        const session = sessionID ? await ctx.session.get({ sessionID }) : undefined
+        const model = input.model ?? (session?.model && { providerID: session.model.providerID, modelID: session.model.id })
+        const agentID = session?.agent
+        const [agentSystem, instructions, entries] = await Promise.all([
+          agentID ? ctx.agent.get({ agentID }).then((result) => result.data.system) : undefined,
+          localInstructions(ctx.location.directory, ctx.location.project.directory),
+          sessionID ? ctx.session.instructions.entry.list({ sessionID }).catch(() => []) : [],
+        ])
+        // Without an identified agent, a matching file is a candidate, not necessarily the active system prompt.
+        const prompt = model && await promptFor(model.modelID, agentSystem)
+        const parts: Captured["parts"] = []
+        if (agentSystem) parts.push({ source: "agent system", text: agentSystem })
+        else if (prompt) parts.push({ source: `prompts/${prompt.file}${agentID ? "" : " (candidate)"}`, text: prompt.text })
+        const items = [
+          ...(instructions ? [{ key: coreInstructions, text: instructions }] : []),
+          ...entries.filter((entry) => entry.key !== coreInstructions).map((entry) => ({
+            key: entry.key,
+            text: typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value),
+          })),
+        ]
+        if (items.length) parts.push({ source: "instructions", text: items.map((item) => item.text).join("\n\n"), items })
+        return { captured: false, kind: "partial", model: model ? `${model.providerID}/${model.modelID}` : "", parts }
       },
     })
   },

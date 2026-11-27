@@ -2,10 +2,11 @@ import { readFile, readdir } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 
+export const configDir = () => process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "opencode")
+
 export const promptFor = async (modelID: string, agentSystem?: string) => {
   if (agentSystem) return undefined
-  const config = process.env.OPENCODE_CONFIG_DIR || path.join(homedir(), ".config", "opencode")
-  const dir = path.join(config, "prompts")
+  const dir = path.join(configDir(), "prompts")
   const id = modelID.toLowerCase()
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
   const files = entries

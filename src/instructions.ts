@@ -1,8 +1,11 @@
 import { readFile, stat } from "node:fs/promises"
+import { homedir } from "node:os"
 import path from "node:path"
+import { configDir } from "./prompt.ts"
 
 const header = "Instructions from: "
 const separator = "\n\n"
+const render = (file: string, content: string) => `${header}${file}\n${content}`
 type Source = { file: string; captured: string } | { captured: string }
 
 const readLocal = async (file: string) => {
@@ -48,7 +51,27 @@ export async function refreshInstructionSources(sources: Source[]) {
     const content = await readLocal(source.file)
     if (content === null) return undefined
     if (content === undefined) return source.captured
-    return `${header}${source.file}\n${content}`
+    return render(source.file, content)
   }))
   return rendered.filter((text) => text !== undefined).join(separator)
+}
+
+export async function localInstructions(directory: string, project: string) {
+  const within = (root: string, file: string) => {
+    const relative = path.relative(root, file)
+    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  }
+  const files = new Set([path.join(configDir(), "AGENTS.md")])
+  if (within(project, directory)) {
+    const stop = within(homedir(), directory) ? homedir() : project
+    for (let dir = directory; within(stop, dir); dir = path.dirname(dir)) {
+      files.add(path.join(dir, "AGENTS.md"))
+      if (dir === stop || dir === path.dirname(dir)) break
+    }
+  }
+  const blocks = await Promise.all([...files].map(async (file) => {
+    const content = await readLocal(file)
+    return typeof content === "string" ? render(file, content) : undefined
+  }))
+  return blocks.filter((block) => block !== undefined).join(separator)
 }

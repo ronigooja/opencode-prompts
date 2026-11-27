@@ -8,7 +8,7 @@ const PreviewPart = z.object({
 })
 
 const Preview = z.discriminatedUnion("captured", [
-  z.object({ captured: z.literal(false) }),
+  z.object({ captured: z.literal(false), kind: z.literal("partial"), model: z.string(), parts: z.array(PreviewPart) }),
   z.object({ captured: z.literal(true), kind: z.string(), model: z.string(), parts: z.array(PreviewPart) }),
 ])
 export type Preview = z.infer<typeof Preview>
@@ -17,7 +17,10 @@ export const Definition = Rpc.define({
   id: "ronigooja.prompts",
   methods: {
     preview: {
-      input: z.object({ sessionID: z.string() }),
+      input: z.object({
+        sessionID: z.string().optional(),
+        model: z.object({ providerID: z.string(), modelID: z.string() }).optional(),
+      }),
       output: Preview,
     },
   },

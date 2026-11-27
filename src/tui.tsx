@@ -30,21 +30,9 @@ export default Plugin.define({
     const rpc = ctx.client.rpc(Definition)
     const preview = async () => {
       const route = ctx.ui.router.current()
-      if (route.type !== "session") {
-        await ctx.ui.dialog.alert({ title: "System prompt", message: "Open a session first." })
-        return
-      }
-      const result = await rpc.preview(
-        { sessionID: route.sessionID },
-        { location: ctx.data.session.get(route.sessionID)?.location ?? ctx.data.location.default() },
-      )
-      if (!result.captured) {
-        await ctx.ui.dialog.alert({
-          title: "System prompt",
-          message: "No request has been captured for this session yet. Send a message first.",
-        })
-        return
-      }
+      const sessionID = route.type === "session" ? route.sessionID : undefined
+      const location = (sessionID && ctx.data.session.get(sessionID)?.location) || ctx.data.location.default()
+      const result = await rpc.preview({ sessionID, model: ctx.ui.model.current() }, { location })
       ctx.ui.dialog.show(() => {
         let scroll: ScrollBoxRenderable | undefined
         const dimensions = useTerminalDimensions()
@@ -71,10 +59,12 @@ export default Plugin.define({
           const list = rows()
           const index = list.findIndex((row) => isSelected(row))
           const next = list[Math.max(0, Math.min(list.length - 1, index + delta))]
+          if (!next) return
           setCursor(next)
           scroll?.scrollChildIntoView(`prompt-row-${idOf(next)}`)
         }
         const toggle = (row: Cursor) => {
+          if (!result.parts[row.part]) return
           setOpened((set) => {
             const next = new Set(set)
             if (next.has(idOf(row))) next.delete(idOf(row))
@@ -134,6 +124,11 @@ export default Plugin.define({
               <text fg={theme.text.base} wrapMode="none" truncate>{result.model}</text>
               <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{result.parts.length} blocks · {fmt(total)} chars</text>
             </box>
+            <Show when={!result.captured}>
+              <text fg={theme.text.muted} wrapMode="word">
+                No request captured. Local AGENTS.md and available settings only; the full system prompt is not yet available.
+              </text>
+            </Show>
             <scrollbox
               ref={(element: ScrollBoxRenderable) => (scroll = element)}
               maxHeight={Math.max(6, dimensions().height - 8)}
