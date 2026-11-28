@@ -11,7 +11,7 @@ const PreviewPart = z.object({
 })
 
 const Preview = z.discriminatedUnion("captured", [
-  z.object({ captured: z.literal(false), kind: z.literal("partial"), model: z.string(), parts: z.array(PreviewPart) }),
+  z.object({ captured: z.literal(false), kind: z.enum(["no-request", "partial"]), model: z.string(), parts: z.array(PreviewPart) }),
   z.object({ captured: z.literal(true), kind: z.string(), model: z.string(), parts: z.array(PreviewPart) }),
 ])
 export type Preview = z.infer<typeof Preview>

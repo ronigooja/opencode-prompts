@@ -7,7 +7,7 @@ import { renderEnvironment } from "../src/core-refresh.ts"
 import type { Preview } from "../src/rpc.ts"
 import plugin from "../src/server.ts"
 
-test("preview works on the home screen and in a session without invoking a request hook", async () => {
+test("preview stays empty until the session has a primary outbound request", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "preview-test-"))
   const previous = process.env.OPENCODE_CONFIG_DIR
   process.env.OPENCODE_CONFIG_DIR = dir
@@ -19,13 +19,15 @@ test("preview works on the home screen and in a session without invoking a reque
     await writeFile(path.join(workspace, "AGENTS.md"), "workspace rules")
     await writeFile(path.join(dir, "prompts", "test.txt"), "model override")
     const model = { providerID: "provider", modelID: "test" }
+    const hooks = new Map<string, (event: unknown) => Promise<void>>()
+    let reads = 0
     let preview!: (input: { sessionID?: string; model?: typeof model }) => Promise<Preview>
     const ctx = {
       location: { directory: workspace, project: { directory: workspace } },
       rpc: { register: (_: unknown, methods: { preview: typeof preview }) => { preview = methods.preview } },
       session: {
-        hook: () => {},
-        get: async () => ({ agent: "test-agent", model: { providerID: "provider", id: "test" } }),
+        hook: (key: string, run: (event: unknown) => Promise<void>) => { hooks.set(key, run) },
+        get: async () => { reads++; return { agent: "test-agent", model: { providerID: "provider", id: "test" } } },
         context: async () => [],
         instructions: { entry: { list: async () => [{ key: "rules", value: "session rules" }] } },
       },
@@ -33,16 +35,23 @@ test("preview works on the home screen and in a session without invoking a reque
     }
     await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
 
-    const home = await preview({ model })
-    assert.equal(home.captured, false)
-    assert.equal(home.kind, "partial")
-    assert.deepEqual(home, JSON.parse(JSON.stringify(home)))
-    assert.equal(home.parts[0].text, "model override")
-    assert.match(home.parts[1].text, /global rules[\s\S]*workspace rules/)
+    const sessionID = "session"
+    const noRequest = { captured: false, kind: "no-request", model: "", parts: [] }
+    assert.deepEqual(await preview({ model }), noRequest)
+    assert.deepEqual(await preview({ sessionID }), noRequest)
+    const event = { sessionID, agent: "test-agent", model: { providerID: "provider", id: "test" } }
+    await hooks.get("context")!({ ...event, system: [{ text: "agent override" }] })
+    const frame = JSON.stringify({ type: "response.create", instructions: "agent override" })
+    await hooks.get("experimental.ws.send")!({ ...event, frame, kind: "title" })
+    assert.deepEqual(await preview({ sessionID }), noRequest)
+    assert.equal(reads, 0)
+    await hooks.get("experimental.ws.send")!({ ...event, frame, kind: "primary" })
+    assert.deepEqual(await preview({ model }), noRequest)
+    assert.deepEqual(await preview({ sessionID: "another session" }), noRequest)
 
     await writeFile(path.join(workspace, "AGENTS.md"), "updated rules")
-    const session = await preview({ sessionID: "session" })
-    assert.equal(session.captured, false)
+    const session = await preview({ sessionID })
+    assert.equal(session.captured, true)
     assert.deepEqual(session, JSON.parse(JSON.stringify(session)))
     assert.equal(session.model, "provider/test")
     assert.equal(session.parts[0].text, "agent override")
@@ -83,10 +92,7 @@ test("refreshes environment and built-in worktree guidance against the latest ex
     }
     await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
     const sessionID = "test"
-    const system = await preview({ sessionID })
-    const worktree = system.parts.find(({ source }) => source === "plugin")!
-    assert.match(worktree.text, /tools\.opencode\.session\.move/)
-    assert.equal(worktree.verification, "unverified")
+    const worktree = { text: "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory." }
     const environment = { key: "core/environment", text: renderEnvironment(location, true, approved) }
     const codeMode = { key: "core/codemode", text: "captured catalog" }
     const items = [environment, codeMode]

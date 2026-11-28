@@ -133,9 +133,10 @@ export default Plugin.define({
       const seq = ++sendSequence
       const id = event.sessionID
       pending.set(id, seq)
-      outbound.delete(id)
       const baseline = captured.get(id)
       const model = `${event.model.providerID}/${event.model.id}`
+      // A primary send can be observed even when its payload cannot be compared.
+      outbound.set(id, { model, digests: new Map() })
       try {
         const text = "frame" in event ? event.frame : await event.request.clone().text()
         const payload = JSON.parse(text)
@@ -180,6 +181,7 @@ export default Plugin.define({
       preview: async ({ sessionID, model: selected }): Promise<Preview> => {
         const found = sessionID ? captured.get(sessionID) : undefined
         const latest = sessionID ? outbound.get(sessionID) : undefined
+        if (!latest) return { captured: false, kind: "no-request", model: "", parts: [] }
         const [session, history, entries, core] = await Promise.all([
           sessionID ? ctx.session.get({ sessionID }).catch(() => undefined) : undefined,
           sessionID ? ctx.session.context({ sessionID }).catch(() => undefined) : undefined,

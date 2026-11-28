@@ -43,6 +43,10 @@ export default Plugin.define({
         await ctx.ui.dialog.alert({ title: "System prompt", message: "Could not load the prompt preview." })
       })
       if (!result) return
+      if (result.kind === "no-request") {
+        await ctx.ui.dialog.alert({ title: "System prompt", message: "Send a message first, then run /prompt-preview." })
+        return
+      }
       ctx.ui.dialog.show(() => {
         let scroll: ScrollBoxRenderable | undefined
         const dimensions = useTerminalDimensions()
