@@ -6,7 +6,7 @@ import { captureInstructionSources, localInstructions, refreshInstructionFiles }
 import { replayMcpGuidance } from "./mcp-guidance.ts"
 import { promptFor } from "./prompt.ts"
 import { Definition, type Preview } from "./rpc.ts"
-import { digest, promptDigests } from "./verify.ts"
+import { digest, inspectPrompt } from "./verify.ts"
 
 type Parts = Preview["parts"]
 type Item = NonNullable<Parts[number]["items"]>[number]
@@ -79,7 +79,13 @@ type Entry = {
   environmentNotice?: string
   instructionSources?: Awaited<ReturnType<typeof captureInstructionSources>>
 }
-type Outbound = { model: string; digests: Map<string, string> }
+type Outbound = {
+  digests: Map<string, string>
+  texts?: Map<string, string>
+  extra?: string[]
+  complete?: boolean
+  uncertain?: ReadonlySet<string>
+}
 
 const itemKey = (key: string) => `instruction:${key}`
 const pluginKey = (text: string) => `plugin:${digest(text)}`
@@ -136,35 +142,47 @@ export default Plugin.define({
       const baseline = captured.get(id)
       const model = `${event.model.providerID}/${event.model.id}`
       // A primary send can be observed even when its payload cannot be compared.
-      outbound.set(id, { model, digests: new Map() })
+      outbound.set(id, { digests: new Map() })
       try {
         const text = "frame" in event ? event.frame : await event.request.clone().text()
         const payload = JSON.parse(text)
         const parts = baseline && modelLabel(baseline.model) === model ? baseline.parts : []
-        const proof = promptDigests(payload, parts.map((part) => part.text))
-        if (!proof || pending.get(id) !== seq) return
+        const inspected = inspectPrompt(payload, parts.map((part) => part.text))
+        if (!inspected || pending.get(id) !== seq) return
+        const { proof, extra, overlap, ambiguous, incomplete } = inspected
         const digests = new Map<string, string>()
+        const texts = new Map<string, string>()
+        const remember = (key: string, text: string) => {
+          digests.set(key, digest(text))
+          if (text) texts.set(key, text)
+        }
+        let complete = !!baseline?.historyKnown && !incomplete && !overlap && !ambiguous
+          && extra.length === 0 && parts.length > 0 && !proof.blocks.includes("different")
+        const uncertain = new Set([...baseline?.updatedKeys ?? []].map(itemKey))
         for (const [i, part] of parts.entries()) {
           if (i === 0 && proof.mapped[i]) digests.set("base", proof.mapped[i])
+          if (part.source === "instructions" && proof.blocks[i] === "match"
+            && part.text !== part.items?.map((item) => item.text).join("\n\n")) complete = false
           if (proof.blocks[i] !== "match") continue
           if (i === 0) digests.set("base", digest(part.text))
           if (part.source === "model identity") digests.set("identity", digest(part.text))
-          if (part.source === "plugin" && isWorktreeGuidance(part.text)) digests.set("worktree", digest(part.text))
+          if (part.source === "plugin" && isWorktreeGuidance(part.text)) remember("worktree", part.text)
           if (part.source === "plugin") digests.set(pluginKey(part.text), digest(part.text))
           if (part.text !== part.items?.map((item) => item.text).join("\n\n")) continue
           for (const item of part.items ?? []) {
-            if (baseline?.historyKnown && !baseline.updatedKeys.has(item.key)) digests.set(itemKey(item.key), digest(item.text))
+            if (baseline?.historyKnown && !baseline.updatedKeys.has(item.key)) remember(itemKey(item.key), item.text)
             else if (item.key === mcp && baseline?.historyStart && baseline.mcpNotices.length
               && includesInOrder(proof.notices, baseline.mcpNotices.map(({ text }) => digest(text)))) {
               const sent = replayMcpGuidance(item.text, baseline.mcpNotices)
-              if (sent !== undefined) digests.set(itemKey(item.key), digest(sent))
+              if (sent !== undefined) remember(itemKey(item.key), sent)
             } else if (item.key === environmentKey && baseline?.environmentNotice
               && proof.notices?.includes(digest(environmentReplacement + baseline.environmentNotice))) {
-              digests.set(itemKey(item.key), digest(`Here is some useful information about the environment you are running in:\n${baseline.environmentNotice}`))
+              remember(itemKey(item.key), `Here is some useful information about the environment you are running in:\n${baseline.environmentNotice}`)
             }
           }
         }
-        outbound.set(id, { model, digests })
+        const attributableExtra = !incomplete && !overlap && parts.length > 0 && proof.blocks.every((block) => block === "match")
+        outbound.set(id, { digests, texts, extra: attributableExtra ? extra : [], complete, uncertain })
       } catch {
         // Unsupported transport payloads cannot verify the preview.
       } finally {
@@ -222,11 +240,12 @@ export default Plugin.define({
         if (machineText !== undefined) core.set(machineKey, machineText)
 
         const currentHash = (key: string, text: string, uncertain = false): Item["verification"] => {
-          if (!text || uncertain || !latest || modelLabel(model) !== latest.model) return "unverified"
+          if (!text || uncertain) return "unverified"
           const hash = digest(text)
           const previous = latest.digests.get(key)
           if (previous === hash) return undefined
-          return previous ? "different" : "unverified"
+          if (previous) return "different"
+          return latest.complete && !latest.uncertain?.has(key) ? "not-in-request" : "unverified"
         }
         const capturedFallback = (key: string, text?: string) => text
           ? { text, captured: true as const, ...status(currentHash(key, text)) }
@@ -245,26 +264,27 @@ export default Plugin.define({
           return [item.key, item.text]
         }))
         const items: Item[] = []
-        const candidates = new Set([...snapshotMap.keys(), ...core.keys(), ...entryMap.keys(), ...(mcpNotices.length ? [mcp] : [])])
+        const sentItems = [...latest.texts?.keys() ?? []].filter((key) => key.startsWith("instruction:")).map((key) => key.slice("instruction:".length))
+        const candidates = new Set([...snapshotMap.keys(), ...core.keys(), ...entryMap.keys(), ...sentItems, ...(mcpNotices.length ? [mcp] : [])])
         for (const key of candidates) {
           const text = key.startsWith("api/") ? entries && (entryMap.get(key) ?? "") : core.get(key)
           if (text === "") {
-            if (latest?.model === modelLabel(model) && latest?.digests.has(itemKey(key))) {
-              items.push({ key, text: "", verification: "different" })
-            }
+            const sent = latest.texts?.get(itemKey(key))
+            if (sent) items.push({ key, text: sent, verification: "from-request" })
             continue
           }
           const fallback = key === mcp ? undefined : (key === catalog ? catalogText : undefined) ?? snapshotMap.get(key)
           if (text === undefined) items.push({ key, ...capturedFallback(itemKey(key), fallback) })
           else items.push({ key, text, ...status(currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete)) })
         }
-        const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
+        const text = items.filter((item) => item.verification !== "from-request").map((item) => item.text).filter(Boolean).join("\n\n")
         if (items.length || instructionPart) parts.push({ source: "instructions", text, items, ...status(items.length ? undefined : "unverified") })
         let displayedWorktree = false
         const addWorktree = () => {
           if (worktree) parts.push({ source: "plugin", text: worktree, ...status(currentHash("worktree", worktree)) })
-          else if (worktree === "" && latest?.model === modelLabel(model) && latest?.digests.has("worktree")) {
-            parts.push({ source: "plugin", text: "", verification: "different" })
+          else if (worktree === "") {
+            const sent = latest.texts?.get("worktree")
+            if (sent) parts.push({ source: "plugin", text: sent, verification: "from-request" })
           }
         }
         for (const part of found?.parts.slice(1) ?? []) {
@@ -277,6 +297,7 @@ export default Plugin.define({
           } else parts.push({ source: part.source, ...capturedFallback(part.source === "model identity" ? "identity" : pluginKey(part.text), part.text) })
         }
         if (!displayedWorktree) addWorktree()
+        for (const text of latest.extra ?? []) parts.push({ source: "outbound system", text, verification: "from-request" })
         const result = { model: modelLabel(model), parts }
         return found ? { captured: true, kind: found.kind, ...result } : { captured: false, kind: "partial", ...result }
       },

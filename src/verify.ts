@@ -87,7 +87,18 @@ const noticeDigests = (payload: unknown) => {
   })
 }
 
-export const promptDigests = (payload: unknown, baseline: readonly string[]): PromptVerification | undefined => {
+const hasLaterInstructions = (payload: RecordValue) => [payload.messages, payload.input].some((list) => {
+  if (!Array.isArray(list)) return false
+  let leading = true
+  for (const item of list) {
+    const privileged = record(item) && (item.role === "system" || item.role === "developer")
+    if (!leading && privileged) return true
+    if (!privileged) leading = false
+  }
+  return false
+})
+
+export const inspectPrompt = (payload: unknown, baseline: readonly string[]) => {
   const parts = extract(payload)
   if (!parts) return undefined
   const whole = parts.map(digest)
@@ -103,5 +114,37 @@ export const promptDigests = (payload: unknown, baseline: readonly string[]): Pr
     }
   }
   const notices = noticeDigests(payload)
-  return { whole, blocks, mapped, ...(notices ? { notices } : {}) }
+  // Account for disjoint matched spans. An ambiguous, overlapping span must not
+  // turn an unknown block into evidence that a module was absent.
+  const extra: string[] = []
+  let overlap = false
+  for (const [index, part] of parts.entries()) {
+    if (blocks[index] === "different") continue
+    const spans = baseline.flatMap((text, i) => {
+      if (blocks[i] !== "match") return []
+      let start = part.indexOf(text)
+      while (start >= 0) {
+        const end = start + text.length
+        if ((start === 0 || part[start - 1] === "\n") && (end === part.length || part[end] === "\n")) return [{ start, end }]
+        start = part.indexOf(text, start + 1)
+      }
+      return []
+    }).sort((a, b) => a.start - b.start)
+    let end = 0
+    for (const span of spans) {
+      if (span.start < end) overlap = true
+      else {
+        const rest = part.slice(end, span.start).replace(/^\n+|\n+$/g, "")
+        if (rest) extra.push(rest)
+      }
+      end = Math.max(end, span.end)
+    }
+    const rest = part.slice(end).replace(/^\n+|\n+$/g, "")
+    if (rest) extra.push(rest)
+  }
+  const proof: PromptVerification = { whole, blocks, mapped, ...(notices ? { notices } : {}) }
+  const ambiguous = baseline.some((text, i) => blocks[i] === "unknown" && occurrences(parts, text) > 0)
+  return { proof, extra, overlap, ambiguous, incomplete: record(payload) && (payload.previous_response_id != null || hasLaterInstructions(payload)) }
 }
+
+export const promptDigests = (payload: unknown, baseline: readonly string[]) => inspectPrompt(payload, baseline)?.proof

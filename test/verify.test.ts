@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { digest, promptDigests } from "../src/verify.ts"
+import { digest, inspectPrompt, promptDigests } from "../src/verify.ts"
 
 test("extracts only leading privileged chat messages", () => {
   const result = promptDigests({ messages: [
@@ -37,4 +37,11 @@ test("rejects unknown, ambiguous and unsupported payloads", () => {
   assert.equal(promptDigests({ instructions: "a", systemInstruction: { parts: [{ text: "b" }] } }, ["a"]), undefined)
   assert.equal(promptDigests({ messages: [{ role: "system", content: [{ type: "image", text: "a" }] }] }, ["a"]), undefined)
   assert.equal(promptDigests({ type: "other", instructions: "a" }, ["a"]), undefined)
+})
+
+test("finds extra system text in joined prompts without using user content", () => {
+  const payload = { instructions: "base\n\nadded block\n\nmodule", input: [{ role: "user", content: "private" }] }
+  assert.deepEqual(inspectPrompt(payload, ["base", "module"])?.extra, ["added block"])
+  assert.equal(inspectPrompt({ ...payload, previous_response_id: "prior" }, ["base", "module"])?.incomplete, true)
+  assert.equal(inspectPrompt({ instructions: "same" }, ["same", "same"])?.ambiguous, true)
 })

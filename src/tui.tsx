@@ -23,8 +23,14 @@ const fmt = (value: number) => value.toLocaleString("en-US")
 const encoder = new TextEncoder()
 const estimateTokens = (text: string) => Math.ceil(encoder.encode(text).length / 4)
 const tokenLabel = (tokens: number) => `≈ ${fmt(tokens)} ${tokens === 1 ? "token" : "tokens"}`
-const verificationLabel = (verification?: string) =>
-  verification === "different" ? "Differs from latest request" : verification === "unverified" ? "Not verified" : undefined
+const verificationLabel = (verification?: string) => {
+  switch (verification) {
+    case "different": return "Differs from latest request"
+    case "unverified": return "Not verified"
+    case "from-request": return "From latest request"
+    case "not-in-request": return "Not in latest request"
+  }
+}
 const measure = (text: string) => {
   const lines = text === "" ? 0 : text.split("\n").length
   return `${tokenLabel(estimateTokens(text))} · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
@@ -60,7 +66,7 @@ export default Plugin.define({
             return [head, ...(part.items ?? []).map((_, item) => ({ part: index, item }))]
           }),
         )
-        const total = result.parts.reduce((sum, part) => sum + estimateTokens(part.text), 0)
+        const total = result.parts.reduce((sum, part) => sum + (part.verification === "from-request" ? 0 : estimateTokens(part.text)), 0)
         const isSelected = (row: Cursor) => idOf(row) === idOf(cursor())
         const ink = (row: Cursor, color: string) => (isSelected(row) ? theme.text.action.primary.focused : color)
         const rowBg = (row: Cursor) => (isSelected(row) ? theme.background.action.primary.focused : undefined)

@@ -113,7 +113,7 @@ test("refreshes environment and built-in worktree guidance against the latest ex
     const changed = await preview({ sessionID })
     assert.match(item(changed, environment.key)!.text, /git repo: no/)
     assert.equal(item(changed, environment.key)?.verification, "different")
-    assert.deepEqual(item(changed, codeMode.key), { key: codeMode.key, text: "", verification: "different" })
+    assert.deepEqual(item(changed, codeMode.key), { ...codeMode, verification: "from-request" })
     const moved = changed.parts.find(({ source }) => source === "plugin")!
     assert.match(moved.text, /opencode_session_move/)
     assert.equal(moved.verification, "different")
@@ -178,7 +178,7 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
     { key: "core/codemode", text: "captured catalog", captured: true },
     { key: "core/environment", text: "captured environment", captured: true },
   ])
-  assert.deepEqual(result.parts[2], { source: "plugin", text: "captured plugin text", captured: true, verification: "unverified" })
+  assert.deepEqual(result.parts[2], { source: "plugin", text: "captured plugin text", captured: true, verification: "not-in-request" })
   await hooks.get("http.request")!({ ...event, request: request([agentSystem, instructions, "captured plugin text"]) })
   assert.deepEqual((await preview({ sessionID })).parts[2], { source: "plugin", text: "captured plugin text", captured: true })
 
@@ -187,13 +187,17 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
     "Instructions for the following MCP servers are no longer available: browser_cli.",
   ].join("\n") })
   agentSystem = "new base"
-  entries = []
+  entries = [{ key: "new", value: "new preview-only rules" }]
   result = await preview({ sessionID })
   assert.equal(result.parts[0].verification, "different")
   const item = result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")
   assert.equal(item?.text, expected)
   assert.equal(item?.verification, "different")
-  assert.deepEqual(result.parts[1].items?.find(({ key }) => key === "api/test"), { key: "api/test", text: "", verification: "different" })
+  assert.deepEqual(result.parts[1].items?.find(({ key }) => key === "api/test"), { key: "api/test", text: api, verification: "from-request" })
+  assert.equal(result.parts[1].items?.find(({ key }) => key === "api/new")?.verification, "not-in-request")
+  assert.equal(result.parts[1].text.includes(api), false)
+  await hooks.get("http.request")!({ ...event, request: request([context.system[0].text, instructions, "captured plugin text", "extra outbound block"]) })
+  assert.deepEqual((await preview({ sessionID })).parts.at(-1), { source: "outbound system", text: "extra outbound block", verification: "from-request" })
 
   await hooks.get("context")!(context)
   const replayed = new Request("https://example.test/v1/responses", { method: "POST", body: JSON.stringify({
