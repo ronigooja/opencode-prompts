@@ -1,7 +1,7 @@
 import { Rpc } from "@opencode/plugin"
 import { z } from "zod"
 
-const Verification = z.enum(["different", "unverified"])
+const Verification = z.enum(["different", "unverified", "captured"])
 const PreviewPart = z.object({
   text: z.string(),
   source: z.string(),

@@ -23,7 +23,11 @@ const fmt = (value: number) => value.toLocaleString("en-US")
 const encoder = new TextEncoder()
 const estimateTokens = (text: string) => Math.ceil(encoder.encode(text).length / 4)
 const tokenLabel = (tokens: number) => `≈ ${fmt(tokens)} ${tokens === 1 ? "token" : "tokens"}`
-const verificationLabel = (status?: string) => status === "different" ? "Differs from latest request" : "Not verified"
+const verificationLabel = (status?: string) => {
+  if (status === "different") return "Differs from latest request"
+  if (status === "captured") return "Captured · Not verified"
+  return "Not verified"
+}
 const measure = (text: string) => {
   const lines = text === "" ? 0 : text.split("\n").length
   return `${tokenLabel(estimateTokens(text))} · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`

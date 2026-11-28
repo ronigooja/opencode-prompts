@@ -78,12 +78,17 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   }
   await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
   const sessionID = "test"
-  const parts = [{ key: "core/mcp-guidance", text: baseline }, { key: "api/test", text: api }]
+  const parts = [
+    { key: "core/mcp-guidance", text: baseline },
+    { key: "api/test", text: api },
+    { key: "core/codemode", text: "captured catalog" },
+    { key: "core/environment", text: "captured environment" },
+  ]
   const instructions = parts.map(({ text }) => text).join("\n\n")
   const model = { providerID: "provider", id: "test" }
   const context = {
     sessionID, agent: "build", model,
-    system: [{ text: agentSystem }, { text: instructions, metadata: { experimental: { instructions: parts } } }],
+    system: [{ text: agentSystem }, { text: instructions, metadata: { experimental: { instructions: parts } } }, { text: "captured plugin text" }],
   }
   const request = (texts: string[]) => new Request("https://example.test/v1/chat/completions", {
     method: "POST",
@@ -98,6 +103,11 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   assert.deepEqual(result, JSON.parse(JSON.stringify(result)))
   assert.equal(result.parts[0].verification, undefined)
   assert.equal(result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")?.verification, undefined)
+  assert.deepEqual(result.parts[1].items?.filter(({ key }) => key === "core/codemode" || key === "core/environment"), [
+    { key: "core/codemode", text: "captured catalog", verification: "captured" },
+    { key: "core/environment", text: "captured environment", verification: "captured" },
+  ])
+  assert.deepEqual(result.parts[2], { source: "plugin", text: "captured plugin text", verification: "captured" })
 
   history.push({ id: "next", type: "system", metadata: { notice: "instructions", instructionSources: ["core/mcp-guidance"] }, text: [
     "New MCP server instructions are available in addition to those previously listed:", render("agent_browser"),

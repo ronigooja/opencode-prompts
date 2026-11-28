@@ -19,6 +19,7 @@ const catalogReplacement = "The Code Mode tool catalog has changed. This catalog
 const machineKey = "core/machines"
 const environmentKey = "core/environment"
 const unavailable = { text: "", verification: "unverified" } as const
+const capturedFallback = (text?: string) => text ? { text, verification: "captured" as const } : unavailable
 const status = (verification: Item["verification"]) => verification ? { verification } : {}
 
 export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Parts {
@@ -223,7 +224,10 @@ export default Plugin.define({
         const parts: Parts = []
         if (agent?.system) parts.push({ source: "agent system", text: agent.system, ...status(currentHash("base", agent.system)) })
         else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, ...status(currentHash("base", prompt.text, !agent)) })
-        else parts.push({ source: "built-in default", ...unavailable })
+        else {
+          const base = found?.parts[0]
+          parts.push({ source: base?.source ?? "built-in default", ...capturedFallback(base?.text) })
+        }
         const instructionPart = found?.parts.find((part) => part.source === "instructions")
         const entryMap = new Map(entries?.map(({ key, value }) => {
           const item = entryItem(key, value)
@@ -239,7 +243,7 @@ export default Plugin.define({
             }
             continue
           }
-          if (text === undefined) items.push({ key, ...unavailable })
+          if (text === undefined) items.push({ key, ...capturedFallback(key === mcp ? undefined : snapshotMap.get(key)) })
           else items.push({ key, text, ...status(currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete)) })
         }
         const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
@@ -248,7 +252,7 @@ export default Plugin.define({
           if (part.source === "instructions") continue
           if (part.source === "model identity" && identity) {
             parts.splice(1, 0, { source: part.source, text: identity, ...status(currentHash("identity", identity)) })
-          } else parts.push({ source: part.source, ...unavailable })
+          } else parts.push({ source: part.source, ...capturedFallback(part.text) })
         }
         const result = { model: modelLabel(model), parts }
         return found ? { captured: true, kind: found.kind, ...result } : { captured: false, kind: "partial", ...result }
