@@ -1,3 +1,6 @@
+import { realpath } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { Context } from "@opencode/plugin/promise/plugin"
 
 // Render current snapshots using the OpenCode 2.4.1 initial renderers. A missing
@@ -5,6 +8,8 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 export async function refreshCore(ctx: Context): Promise<Map<string, string>> {
   const result = new Map<string, string>()
   result.set("core/date", `Today's date: ${new Date().toDateString()}`)
+  const environment = await refreshEnvironment(ctx)
+  if (environment !== undefined) result.set("core/environment", environment)
 
   try {
     const { data } = await ctx.reference.list()
@@ -31,11 +36,58 @@ export async function refreshCore(ctx: Context): Promise<Map<string, string>> {
   return result
 }
 
+async function refreshEnvironment(ctx: Context) {
+  try {
+    const [{ data: vcs }, tmp] = await Promise.all([ctx.vcs.get(), realpath(join(tmpdir(), "opencode"))])
+    if (vcs.provider !== undefined && vcs.provider !== "git" && vcs.provider !== "hg") return undefined
+    return renderEnvironment(ctx.location, vcs.provider === "git", tmp)
+  } catch {
+    return undefined
+  }
+}
+
+export function renderEnvironment(location: { directory: string; project: { directory: string } }, git: boolean, tmp: string) {
+  return [
+    "Here is some useful information about the environment you are running in:",
+    "<env>",
+    `  Working directory: ${location.directory}`,
+    `  Workspace root folder: ${location.project.directory}`,
+    `  Is directory a git repo: ${git ? "yes" : "no"}`,
+    `  Platform: ${process.platform}`,
+    `  Prefer ${tmp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+    "</env>",
+  ].join("\n")
+}
+
 type Permissions = NonNullable<Awaited<ReturnType<Context["session"]["get"]>>["permissions"]>
 
 const matches = (value: string, pattern: string) => {
   const regex = pattern.replaceAll("\\", "/").replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")
   return new RegExp(`^${regex.endsWith(" .*") ? `${regex.slice(0, -3)}( .*)?` : regex}$`, "s").test(value.replaceAll("\\", "/"))
+}
+
+// OpenCode's snapshot hides a tool only when its last action rule denies all resources.
+const disabled = (action: string, permissions: Permissions) => {
+  const rule = permissions.findLast((rule) => matches(action, rule.action))
+  return rule?.resource === "*" && rule.effect === "deny"
+}
+
+export const codeModeAvailable = (permissions: Permissions) => !disabled("execute", permissions)
+
+const worktreePrefix = "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider "
+const worktreeCode = `${worktreePrefix}using \`execute\` to call \`tools.opencode.session.move\` and make the worktree the session's working directory.`
+const worktreeDirect = `${worktreePrefix}calling \`opencode_session_move\` to make the worktree the session's working directory.`
+export const isWorktreeGuidance = (text: string) => text === worktreeCode || text === worktreeDirect
+
+export async function refreshWorktreeGuidance(ctx: Context, permissions: Permissions) {
+  if (codeModeAvailable(permissions)) return worktreeCode
+  try {
+    const tools = await ctx.tool.list()
+    const move = tools.find(({ id }) => id === "opencode_session_move")
+    return move && !disabled(move.options?.permission ?? move.id, permissions) ? worktreeDirect : ""
+  } catch {
+    return undefined
+  }
 }
 
 export async function refreshSkills(ctx: Context, permissions: Permissions) {

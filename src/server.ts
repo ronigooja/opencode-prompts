@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
-import { refreshCore, refreshSkills } from "./core-refresh.ts"
+import { codeModeAvailable, isWorktreeGuidance, refreshCore, refreshSkills, refreshWorktreeGuidance } from "./core-refresh.ts"
 import { captureInstructionSources, localInstructions, refreshInstructionFiles } from "./instructions.ts"
 import { replayMcpGuidance } from "./mcp-guidance.ts"
 import { promptFor } from "./prompt.ts"
@@ -18,6 +18,7 @@ const catalog = "core/codemode"
 const catalogReplacement = "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.\n\n"
 const machineKey = "core/machines"
 const environmentKey = "core/environment"
+const environmentReplacement = "The environment you are running in is now:\n"
 const unavailable = { text: "", verification: "unverified" } as const
 const capturedFallback = (text?: string) => text ? { text, verification: "captured" as const } : unavailable
 const status = (verification: Item["verification"]) => verification ? { verification } : {}
@@ -76,6 +77,7 @@ type Entry = {
   updatedKeys: ReadonlySet<string>
   historyKnown: boolean
   mcpNotices: { text: string }[]
+  environmentNotice?: string
   instructionSources?: Awaited<ReturnType<typeof captureInstructionSources>>
 }
 type Outbound = { model: string; digests: Map<string, string> }
@@ -119,6 +121,7 @@ export default Plugin.define({
         historyStart: history?.[0]?.id,
         historyKnown: history !== undefined,
         mcpNotices: noticesFor(history, mcp).map(({ text }) => ({ text })),
+        environmentNotice: latestFullNotice(history, environmentKey, environmentReplacement),
         updatedKeys,
         instructionSources: core && (previous?.historyStart === history?.[0]?.id && previous?.parts.some((part) => part.items?.some((item) => item.key === coreInstructions && item.text === core.text))
           ? previous.instructionSources : await captureInstructionSources(core.text)),
@@ -145,6 +148,7 @@ export default Plugin.define({
           if (proof.blocks[i] !== "match") continue
           if (i === 0) digests.set("base", digest(part.text))
           if (part.source === "model identity") digests.set("identity", digest(part.text))
+          if (part.source === "plugin" && isWorktreeGuidance(part.text)) digests.set("worktree", digest(part.text))
           if (part.text !== part.items?.map((item) => item.text).join("\n\n")) continue
           for (const item of part.items ?? []) {
             if (baseline?.historyKnown && !baseline.updatedKeys.has(item.key)) digests.set(itemKey(item.key), digest(item.text))
@@ -152,6 +156,9 @@ export default Plugin.define({
               && includesInOrder(proof.notices, baseline.mcpNotices.map(({ text }) => digest(text)))) {
               const sent = replayMcpGuidance(item.text, baseline.mcpNotices)
               if (sent !== undefined) digests.set(itemKey(item.key), digest(sent))
+            } else if (item.key === environmentKey && baseline?.environmentNotice
+              && proof.notices?.includes(digest(environmentReplacement + baseline.environmentNotice))) {
+              digests.set(itemKey(item.key), digest(`Here is some useful information about the environment you are running in:\n${baseline.environmentNotice}`))
             }
           }
         }
@@ -186,10 +193,12 @@ export default Plugin.define({
         const snapshot = found?.parts.flatMap((part) => part.items ?? []) ?? []
         const snapshotMap = new Map(snapshot.map((item) => [item.key, item.text]))
 
-        const [knownFiles, skills, identity] = await Promise.all([
+        const permissions = session && agent?.permissions && [...agent.permissions, ...(session.permissions ?? [])]
+        const [knownFiles, skills, identity, worktree] = await Promise.all([
           found?.instructionSources && refreshInstructionFiles(found.instructionSources),
-          session && agent?.permissions && refreshSkills(ctx, [...agent.permissions, ...(session.permissions ?? [])]),
+          permissions && refreshSkills(ctx, permissions),
           model && found?.parts.some((part) => part.source === "model identity") && modelIdentity(ctx, model),
+          permissions && refreshWorktreeGuidance(ctx, permissions),
         ])
         if (skills !== undefined) core.set("core/skill-guidance", skills)
         const local = await localInstructions(ctx.location.directory, ctx.location.project.directory, knownFiles?.files)
@@ -204,14 +213,10 @@ export default Plugin.define({
         if (mcpText !== undefined) core.set(mcp, mcpText)
         const catalogText = latestFullNotice(history, catalog, catalogReplacement,
           "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.")
-        if (catalogText !== undefined) core.set(catalog, catalogText)
+        if (permissions && !codeModeAvailable(permissions)) core.set(catalog, "")
         const machineText = latestFullNotice(history, machineKey, "The available machines have changed. This list supersedes the previous available machines list.\n",
           "Other machines are no longer available. Do not use any previously listed machine.")
         if (machineText !== undefined) core.set(machineKey, machineText)
-        const environment = latestFullNotice(history, environmentKey, "The environment you are running in is now:\n")
-        if (environment?.includes(`\n  Working directory: ${ctx.location.directory}\n`) && environment.endsWith("</env>")) {
-          core.set(environmentKey, `Here is some useful information about the environment you are running in:\n${environment}`)
-        }
 
         const currentHash = (key: string, text: string, uncertain = false): Item["verification"] => {
           if (!text || uncertain || !latest || modelLabel(model) !== latest.model) return "unverified"
@@ -243,17 +248,29 @@ export default Plugin.define({
             }
             continue
           }
-          if (text === undefined) items.push({ key, ...capturedFallback(key === mcp ? undefined : snapshotMap.get(key)) })
+          const fallback = key === mcp ? undefined : (key === catalog ? catalogText : undefined) ?? snapshotMap.get(key)
+          if (text === undefined) items.push({ key, ...capturedFallback(fallback) })
           else items.push({ key, text, ...status(currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete)) })
         }
         const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
         if (items.length || instructionPart) parts.push({ source: "instructions", text, items, ...status(items.length ? undefined : "unverified") })
+        let displayedWorktree = false
+        const addWorktree = () => {
+          if (worktree) parts.push({ source: "plugin", text: worktree, ...status(currentHash("worktree", worktree)) })
+          else if (worktree === "" && latest?.model === modelLabel(model) && latest?.digests.has("worktree")) {
+            parts.push({ source: "plugin", text: "", verification: "different" })
+          }
+        }
         for (const part of found?.parts.slice(1) ?? []) {
           if (part.source === "instructions") continue
           if (part.source === "model identity" && identity) {
             parts.splice(1, 0, { source: part.source, text: identity, ...status(currentHash("identity", identity)) })
+          } else if (part.source === "plugin" && isWorktreeGuidance(part.text) && worktree !== undefined) {
+            if (!displayedWorktree) addWorktree()
+            displayedWorktree = true
           } else parts.push({ source: part.source, ...capturedFallback(part.text) })
         }
+        if (!displayedWorktree) addWorktree()
         const result = { model: modelLabel(model), parts }
         return found ? { captured: true, kind: found.kind, ...result } : { captured: false, kind: "partial", ...result }
       },

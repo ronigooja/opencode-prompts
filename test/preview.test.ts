@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { test } from "node:test"
+import { renderEnvironment } from "../src/core-refresh.ts"
 import type { Preview } from "../src/rpc.ts"
 import plugin from "../src/server.ts"
 
@@ -49,6 +50,70 @@ test("preview works on the home screen and in a session without invoking a reque
   } finally {
     if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
     else process.env.OPENCODE_CONFIG_DIR = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("refreshes environment and built-in worktree guidance against the latest exit capture", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "preview-environment-"))
+  const previous = process.env.TMPDIR
+  process.env.TMPDIR = dir
+  try {
+    const tmp = path.join(dir, "opencode")
+    await mkdir(tmp)
+    const approved = await realpath(tmp)
+    const location = { directory: dir, project: { directory: dir } }
+    const hooks = new Map<string, (event: unknown) => Promise<void>>()
+    let preview!: (input: { sessionID: string }) => Promise<Preview>
+    let provider: string | undefined = "git"
+    let permissions: { action: string; resource: string; effect: string }[] = []
+    const model = { providerID: "provider", id: "test" }
+    const ctx = {
+      location,
+      vcs: { get: async () => ({ data: { provider } }) },
+      tool: { list: async () => [{ id: "opencode_session_move" }] },
+      rpc: { register: (_: unknown, methods: { preview: typeof preview }) => { preview = methods.preview } },
+      session: {
+        hook: (key: string, run: (event: unknown) => Promise<void>) => { hooks.set(key, run) },
+        get: async () => ({ agent: "build", permissions, model }),
+        context: async () => [{ id: "first", type: "user" }],
+        instructions: { entry: { list: async () => [] } },
+      },
+      agent: { get: async () => ({ data: { system: "base", permissions: [] } }) },
+    }
+    await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
+    const sessionID = "test"
+    const system = await preview({ sessionID })
+    const worktree = system.parts.find(({ source }) => source === "plugin")!
+    assert.match(worktree.text, /tools\.opencode\.session\.move/)
+    assert.equal(worktree.verification, "unverified")
+    const environment = { key: "core/environment", text: renderEnvironment(location, true, approved) }
+    const codeMode = { key: "core/codemode", text: "captured catalog" }
+    const items = [environment, codeMode]
+    const instructions = items.map(({ text }) => text).join("\n\n")
+    const event = { sessionID, model, agent: "build", kind: "primary" }
+    await hooks.get("context")!({ ...event, system: [
+      { text: "base" }, { text: instructions, metadata: { experimental: { instructions: items } } }, { text: worktree.text },
+    ] })
+    await hooks.get("experimental.ws.send")!({ ...event, frame: JSON.stringify({ type: "response.create", instructions: `base\n\n${instructions}\n\n${worktree.text}` }) })
+    const item = (result: Preview, key: string) => result.parts.flatMap(({ items }) => items ?? []).find((entry) => entry.key === key)
+    const matched = await preview({ sessionID })
+    assert.deepEqual(item(matched, environment.key), environment)
+    assert.deepEqual(item(matched, codeMode.key), { ...codeMode, verification: "captured" })
+    assert.deepEqual(matched.parts.find(({ source }) => source === "plugin"), { source: "plugin", text: worktree.text })
+
+    provider = undefined
+    permissions = [{ action: "execute", resource: "*", effect: "deny" }]
+    const changed = await preview({ sessionID })
+    assert.match(item(changed, environment.key)!.text, /git repo: no/)
+    assert.equal(item(changed, environment.key)?.verification, "different")
+    assert.deepEqual(item(changed, codeMode.key), { key: codeMode.key, text: "", verification: "different" })
+    const moved = changed.parts.find(({ source }) => source === "plugin")!
+    assert.match(moved.text, /opencode_session_move/)
+    assert.equal(moved.verification, "different")
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = previous
     await rm(dir, { recursive: true, force: true })
   }
 })
