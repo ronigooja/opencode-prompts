@@ -19,6 +19,7 @@ const catalogReplacement = "The Code Mode tool catalog has changed. This catalog
 const machineKey = "core/machines"
 const environmentKey = "core/environment"
 const unavailable = { text: "", verification: "unverified" } as const
+const status = (verification: Item["verification"]) => verification ? { verification } : {}
 
 export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Parts {
   return system.map((part, index) => {
@@ -220,8 +221,8 @@ export default Plugin.define({
         }
 
         const parts: Parts = []
-        if (agent?.system) parts.push({ source: "agent system", text: agent.system, verification: currentHash("base", agent.system) })
-        else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, verification: currentHash("base", prompt.text, !agent) })
+        if (agent?.system) parts.push({ source: "agent system", text: agent.system, ...status(currentHash("base", agent.system)) })
+        else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, ...status(currentHash("base", prompt.text, !agent)) })
         else parts.push({ source: "built-in default", ...unavailable })
         const instructionPart = found?.parts.find((part) => part.source === "instructions")
         const entryMap = new Map(entries?.map(({ key, value }) => {
@@ -239,14 +240,14 @@ export default Plugin.define({
             continue
           }
           if (text === undefined) items.push({ key, ...unavailable })
-          else items.push({ key, text, verification: currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete) })
+          else items.push({ key, text, ...status(currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete)) })
         }
         const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
-        if (items.length || instructionPart) parts.push({ source: "instructions", text, items, verification: items.length ? undefined : "unverified" })
+        if (items.length || instructionPart) parts.push({ source: "instructions", text, items, ...status(items.length ? undefined : "unverified") })
         for (const part of found?.parts.slice(1) ?? []) {
           if (part.source === "instructions") continue
           if (part.source === "model identity" && identity) {
-            parts.splice(1, 0, { source: part.source, text: identity, verification: currentHash("identity", identity) })
+            parts.splice(1, 0, { source: part.source, text: identity, ...status(currentHash("identity", identity)) })
           } else parts.push({ source: part.source, ...unavailable })
         }
         const result = { model: modelLabel(model), parts }

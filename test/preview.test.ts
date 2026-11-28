@@ -35,12 +35,14 @@ test("preview works on the home screen and in a session without invoking a reque
     const home = await preview({ model })
     assert.equal(home.captured, false)
     assert.equal(home.kind, "partial")
+    assert.deepEqual(home, JSON.parse(JSON.stringify(home)))
     assert.equal(home.parts[0].text, "model override")
     assert.match(home.parts[1].text, /global rules[\s\S]*workspace rules/)
 
     await writeFile(path.join(workspace, "AGENTS.md"), "updated rules")
     const session = await preview({ sessionID: "session" })
     assert.equal(session.captured, false)
+    assert.deepEqual(session, JSON.parse(JSON.stringify(session)))
     assert.equal(session.model, "provider/test")
     assert.equal(session.parts[0].text, "agent override")
     assert.match(session.parts[1].text, /updated rules[\s\S]*session rules/)
@@ -93,6 +95,7 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   assert.equal(event.request.bodyUsed, false)
   await hooks.get("http.request")!({ ...event, kind: "title", request: request(["title"]) })
   let result = await preview({ sessionID })
+  assert.deepEqual(result, JSON.parse(JSON.stringify(result)))
   assert.equal(result.parts[0].verification, undefined)
   assert.equal(result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")?.verification, undefined)
 
@@ -116,7 +119,7 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   }) })
   await hooks.get("http.request")!({ ...event, request: replayed })
   const verified = (await preview({ sessionID })).parts[1].items?.find(({ key }) => key === "core/mcp-guidance")
-  assert.deepEqual(verified, { key: "core/mcp-guidance", text: expected, verification: undefined })
+  assert.deepEqual(verified, { key: "core/mcp-guidance", text: expected })
 
   history.splice(0, history.length, { id: "after-compaction", type: "user" }, history[1])
   const withoutBaseline = (await preview({ sessionID })).parts[1].items?.find(({ key }) => key === "core/mcp-guidance")

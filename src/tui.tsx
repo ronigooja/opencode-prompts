@@ -37,7 +37,11 @@ export default Plugin.define({
       const route = ctx.ui.router.current()
       const sessionID = route.type === "session" ? route.sessionID : undefined
       const location = (sessionID && ctx.data.session.get(sessionID)?.location) || ctx.data.location.default()
-      const result = await rpc.preview({ sessionID, model: ctx.ui.model.current() }, { location })
+      const model = ctx.ui.model.current()
+      const result = await rpc.preview({ ...(sessionID ? { sessionID } : {}), ...(model ? { model } : {}) }, { location }).catch(async () => {
+        await ctx.ui.dialog.alert({ title: "System prompt", message: "Could not load the prompt preview." })
+      })
+      if (!result) return
       ctx.ui.dialog.show(() => {
         let scroll: ScrollBoxRenderable | undefined
         const dimensions = useTerminalDimensions()
