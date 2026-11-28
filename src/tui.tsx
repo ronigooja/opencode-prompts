@@ -19,9 +19,13 @@ const sourceKind = (source: string) => {
 
 const idOf = (cursor: Cursor) => (cursor.item === undefined ? `${cursor.part}` : `${cursor.part}.${cursor.item}`)
 const fmt = (value: number) => value.toLocaleString("en-US")
+// A UTF-8 byte heuristic, not a model-specific tokenizer.
+const encoder = new TextEncoder()
+const estimateTokens = (text: string) => Math.ceil(encoder.encode(text).length / 4)
+const tokenLabel = (tokens: number) => `≈ ${fmt(tokens)} ${tokens === 1 ? "token" : "tokens"}`
 const measure = (text: string) => {
   const lines = text === "" ? 0 : text.split("\n").length
-  return `${fmt(text.length)} chars · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
+  return `${tokenLabel(estimateTokens(text))} · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
 }
 
 export default Plugin.define({
@@ -46,7 +50,7 @@ export default Plugin.define({
             return [head, ...(part.items ?? []).map((_, item) => ({ part: index, item }))]
           }),
         )
-        const total = result.parts.reduce((sum, part) => sum + part.text.length, 0)
+        const total = result.parts.reduce((sum, part) => sum + estimateTokens(part.text), 0)
         const isSelected = (row: Cursor) => idOf(row) === idOf(cursor())
         const ink = (row: Cursor, color: string) => (isSelected(row) ? theme.text.action.primary.focused : color)
         const rowBg = (row: Cursor) => (isSelected(row) ? theme.background.action.primary.focused : undefined)
@@ -122,12 +126,10 @@ export default Plugin.define({
                 <span style={{ fg: theme.background.base, bg: theme.hue.accent[500], attributes: TextAttributes.BOLD }}> {result.kind} </span>
               </text>
               <text fg={theme.text.base} wrapMode="none" truncate>{result.model}</text>
-              <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{result.parts.length} blocks · {fmt(total)} chars</text>
+              <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{result.parts.length} blocks · {tokenLabel(total)}</text>
             </box>
             <Show when={!result.captured}>
-              <text fg={theme.text.muted} wrapMode="word">
-                No request captured. Local AGENTS.md and available settings only; the full system prompt is not yet available.
-              </text>
+              <text fg={theme.text.muted} wrapMode="none" truncate>Partial preview · No request captured</text>
             </Show>
             <scrollbox
               ref={(element: ScrollBoxRenderable) => (scroll = element)}
