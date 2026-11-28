@@ -23,11 +23,10 @@ const fmt = (value: number) => value.toLocaleString("en-US")
 const encoder = new TextEncoder()
 const estimateTokens = (text: string) => Math.ceil(encoder.encode(text).length / 4)
 const tokenLabel = (tokens: number) => `≈ ${fmt(tokens)} ${tokens === 1 ? "token" : "tokens"}`
-const verificationLabel = (status?: string) => {
-  if (status === "different") return "Differs from latest request"
-  if (status === "captured") return "Captured · Not verified"
-  return "Not verified"
-}
+const verificationLabel = ({ captured, verification }: { captured?: true; verification?: string }) => [
+  captured && "Captured",
+  verification === "different" ? "Differs from latest request" : verification === "unverified" && "Not verified",
+].filter(Boolean).join(" · ")
 const measure = (text: string) => {
   const lines = text === "" ? 0 : text.split("\n").length
   return `${tokenLabel(estimateTokens(text))} · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
@@ -160,8 +159,8 @@ export default Plugin.define({
                           {headOpen() ? "▼" : "▶"} [{partIndex()}]{" "}
                           <span style={{ fg: badge(part.source, head()), attributes: TextAttributes.BOLD }}>{part.source}</span>{" "}
                           <span style={{ fg: ink(head(), theme.text.muted) }}>{measure(part.text)}</span>
-                          <Show when={part.verification}>
-                            <span style={{ fg: ink(head(), theme.text.muted) }}> · {verificationLabel(part.verification)}</span>
+                          <Show when={verificationLabel(part)}>
+                            <span style={{ fg: ink(head(), theme.text.muted) }}> · {verificationLabel(part)}</span>
                           </Show>
                         </text>
                       </box>
@@ -184,8 +183,8 @@ export default Plugin.define({
                                   <text fg={ink(row(), theme.text.base)} wrapMode="none" truncate>
                                     {itemOpen() ? "▼" : "▶"} {item.key}{" "}
                                     <span style={{ fg: ink(row(), theme.text.muted) }}>{measure(item.text)}</span>
-                                    <Show when={item.verification}>
-                                      <span style={{ fg: ink(row(), theme.text.muted) }}> · {verificationLabel(item.verification)}</span>
+                                    <Show when={verificationLabel(item)}>
+                                      <span style={{ fg: ink(row(), theme.text.muted) }}> · {verificationLabel(item)}</span>
                                     </Show>
                                   </text>
                                 </box>

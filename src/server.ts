@@ -20,7 +20,6 @@ const machineKey = "core/machines"
 const environmentKey = "core/environment"
 const environmentReplacement = "The environment you are running in is now:\n"
 const unavailable = { text: "", verification: "unverified" } as const
-const capturedFallback = (text?: string) => text ? { text, verification: "captured" as const } : unavailable
 const status = (verification: Item["verification"]) => verification ? { verification } : {}
 
 export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Parts {
@@ -83,6 +82,7 @@ type Entry = {
 type Outbound = { model: string; digests: Map<string, string> }
 
 const itemKey = (key: string) => `instruction:${key}`
+const pluginKey = (text: string) => `plugin:${digest(text)}`
 const includesInOrder = (sent: readonly string[] | undefined, expected: string[]) => {
   let i = 0
   for (const hash of sent ?? []) if (hash === expected[i]) i++
@@ -149,6 +149,7 @@ export default Plugin.define({
           if (i === 0) digests.set("base", digest(part.text))
           if (part.source === "model identity") digests.set("identity", digest(part.text))
           if (part.source === "plugin" && isWorktreeGuidance(part.text)) digests.set("worktree", digest(part.text))
+          if (part.source === "plugin") digests.set(pluginKey(part.text), digest(part.text))
           if (part.text !== part.items?.map((item) => item.text).join("\n\n")) continue
           for (const item of part.items ?? []) {
             if (baseline?.historyKnown && !baseline.updatedKeys.has(item.key)) digests.set(itemKey(item.key), digest(item.text))
@@ -225,13 +226,16 @@ export default Plugin.define({
           if (previous === hash) return undefined
           return previous ? "different" : "unverified"
         }
+        const capturedFallback = (key: string, text?: string) => text
+          ? { text, captured: true as const, ...status(currentHash(key, text)) }
+          : unavailable
 
         const parts: Parts = []
         if (agent?.system) parts.push({ source: "agent system", text: agent.system, ...status(currentHash("base", agent.system)) })
         else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, ...status(currentHash("base", prompt.text, !agent)) })
         else {
           const base = found?.parts[0]
-          parts.push({ source: base?.source ?? "built-in default", ...capturedFallback(base?.text) })
+          parts.push({ source: base?.source ?? "built-in default", ...capturedFallback("base", base?.text) })
         }
         const instructionPart = found?.parts.find((part) => part.source === "instructions")
         const entryMap = new Map(entries?.map(({ key, value }) => {
@@ -249,7 +253,7 @@ export default Plugin.define({
             continue
           }
           const fallback = key === mcp ? undefined : (key === catalog ? catalogText : undefined) ?? snapshotMap.get(key)
-          if (text === undefined) items.push({ key, ...capturedFallback(fallback) })
+          if (text === undefined) items.push({ key, ...capturedFallback(itemKey(key), fallback) })
           else items.push({ key, text, ...status(currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete)) })
         }
         const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
@@ -268,7 +272,7 @@ export default Plugin.define({
           } else if (part.source === "plugin" && isWorktreeGuidance(part.text) && worktree !== undefined) {
             if (!displayedWorktree) addWorktree()
             displayedWorktree = true
-          } else parts.push({ source: part.source, ...capturedFallback(part.text) })
+          } else parts.push({ source: part.source, ...capturedFallback(part.source === "model identity" ? "identity" : pluginKey(part.text), part.text) })
         }
         if (!displayedWorktree) addWorktree()
         const result = { model: modelLabel(model), parts }

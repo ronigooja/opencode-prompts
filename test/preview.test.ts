@@ -99,7 +99,7 @@ test("refreshes environment and built-in worktree guidance against the latest ex
     const item = (result: Preview, key: string) => result.parts.flatMap(({ items }) => items ?? []).find((entry) => entry.key === key)
     const matched = await preview({ sessionID })
     assert.deepEqual(item(matched, environment.key), environment)
-    assert.deepEqual(item(matched, codeMode.key), { ...codeMode, verification: "captured" })
+    assert.deepEqual(item(matched, codeMode.key), { ...codeMode, captured: true })
     assert.deepEqual(matched.parts.find(({ source }) => source === "plugin"), { source: "plugin", text: worktree.text })
 
     provider = undefined
@@ -169,10 +169,12 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   assert.equal(result.parts[0].verification, undefined)
   assert.equal(result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")?.verification, undefined)
   assert.deepEqual(result.parts[1].items?.filter(({ key }) => key === "core/codemode" || key === "core/environment"), [
-    { key: "core/codemode", text: "captured catalog", verification: "captured" },
-    { key: "core/environment", text: "captured environment", verification: "captured" },
+    { key: "core/codemode", text: "captured catalog", captured: true },
+    { key: "core/environment", text: "captured environment", captured: true },
   ])
-  assert.deepEqual(result.parts[2], { source: "plugin", text: "captured plugin text", verification: "captured" })
+  assert.deepEqual(result.parts[2], { source: "plugin", text: "captured plugin text", captured: true, verification: "unverified" })
+  await hooks.get("http.request")!({ ...event, request: request([agentSystem, instructions, "captured plugin text"]) })
+  assert.deepEqual((await preview({ sessionID })).parts[2], { source: "plugin", text: "captured plugin text", captured: true })
 
   history.push({ id: "next", type: "system", metadata: { notice: "instructions", instructionSources: ["core/mcp-guidance"] }, text: [
     "New MCP server instructions are available in addition to those previously listed:", render("agent_browser"),
@@ -204,5 +206,8 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
   assert.equal((await preview({ sessionID })).parts[0].verification, "different")
   const unsupported = { ...event, frame: JSON.stringify({ type: "other" }) }
   await hooks.get("experimental.ws.send")!(unsupported)
-  assert.equal((await preview({ sessionID })).parts[0].verification, "unverified")
+  const unverified = await preview({ sessionID })
+  assert.equal(unverified.parts[0].verification, "unverified")
+  assert.deepEqual(unverified.parts[1].items?.find(({ key }) => key === "core/codemode"),
+    { key: "core/codemode", text: "captured catalog", captured: true, verification: "unverified" })
 })
