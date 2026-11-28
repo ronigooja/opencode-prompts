@@ -1,13 +1,26 @@
 import { Plugin } from "@opencode/plugin"
+import type { Context } from "@opencode/plugin/promise/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
-import { Definition, type Preview } from "./rpc.ts"
+import { refreshCore, refreshSkills } from "./core-refresh.ts"
+import { captureInstructionSources, localInstructions, refreshInstructionFiles } from "./instructions.ts"
+import { replayMcpGuidance } from "./mcp-guidance.ts"
 import { promptFor } from "./prompt.ts"
-import { captureInstructionSources, localInstructions, refreshInstructionSources } from "./instructions.ts"
+import { Definition, type Preview } from "./rpc.ts"
+import { digest, promptDigests } from "./verify.ts"
 
-type Captured = Omit<Extract<Preview, { captured: true }>, "captured">
+type Parts = Preview["parts"]
+type Item = NonNullable<Parts[number]["items"]>[number]
+type Model = { providerID: string; modelID: string }
+type History = Awaited<ReturnType<Context["session"]["context"]>>
 const coreInstructions = "core/instructions"
+const mcp = "core/mcp-guidance"
+const catalog = "core/codemode"
+const catalogReplacement = "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.\n\n"
+const machineKey = "core/machines"
+const environmentKey = "core/environment"
+const unavailable = { text: "", verification: "unverified" } as const
 
-export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Captured["parts"] {
+export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Parts {
   return system.map((part, index) => {
     if (index === 0) return { text: part.text, source: file ? `prompts/${file}` : agentSystem ? "agent system" : "built-in default" }
     if (part.text.startsWith("# Your Model")) return { text: part.text, source: "model identity" }
@@ -23,107 +36,221 @@ export function previewParts(system: SessionHooks["context"]["system"], file?: s
   })
 }
 
+const noticesFor = (history: History | undefined, key: string) => (history ?? []).flatMap((message) => {
+  const metadata = message.metadata
+  return message.type === "system" && metadata?.notice === "instructions"
+    && Array.isArray(metadata.instructionSources) && metadata.instructionSources.includes(key) ? [message] : []
+})
+
+function latestFullNotice(history: History | undefined, key: string, prefix: string, removed?: string) {
+  const notice = noticesFor(history, key).at(-1)
+  if (!notice || !Array.isArray(notice.metadata?.instructionSources) || notice.metadata.instructionSources.length !== 1) return undefined
+  if (notice.text === removed) return ""
+  return notice.text.startsWith(prefix) ? notice.text.slice(prefix.length) : undefined
+}
+
+async function modelIdentity(ctx: Context, model: Model) {
+  try {
+    const { data } = await ctx.model.list()
+    const match = data.find((entry) => entry.providerID === model.providerID && entry.id === model.modelID)
+    return match && `# Your Model\n- Name: ${match.name}\n- Provider ID: ${model.providerID}\n- Model ID: ${model.modelID}`
+  } catch {
+    return undefined
+  }
+}
+
+const modelLabel = (model?: Model) => model ? `${model.providerID}/${model.modelID}` : ""
+const entryItem = (key: string, value: unknown): Item => ({
+  key: `api/${key}`,
+  text: `<context key="${key}">\n${typeof value === "string" ? value : JSON.stringify(value, null, 2)}\n</context>`,
+})
+
+type Entry = {
+  kind: string
+  agentID: string
+  model: Model
+  parts: Parts
+  historyStart?: string
+  updatedKeys: ReadonlySet<string>
+  historyKnown: boolean
+  mcpNotices: { text: string }[]
+  instructionSources?: Awaited<ReturnType<typeof captureInstructionSources>>
+}
+type Outbound = { model: string; digests: Map<string, string> }
+
+const itemKey = (key: string) => `instruction:${key}`
+const includesInOrder = (sent: readonly string[] | undefined, expected: string[]) => {
+  let i = 0
+  for (const hash of sent ?? []) if (hash === expected[i]) i++
+  return i === expected.length
+}
+
 export default Plugin.define({
   id: "ronigooja.prompts",
   setup: async (ctx) => {
-    type Entry = Captured & {
-      modelID: string
-      agentSystem?: string
-      base?: string
-      instructions?: { text: string; sources: ReturnType<typeof captureInstructionSources> }
-    }
     const captured = new Map<string, Entry>()
+    const outbound = new Map<string, Outbound | undefined>()
+    let sendSequence = 0
+    const pending = new Map<string, number>()
 
-    const hook = (kind: string) =>
-      async (event: SessionHooks["context"]) => {
-        const agent = await ctx.agent.get({ agentID: event.agent })
-        const prompt = await promptFor(event.model.id, agent.data.system)
-        const first = event.system[0]
-        if (prompt && first) event.system[0] = { ...first, text: prompt.text }
-        const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agent.data.system)
-        const core = parts.find((part) => part.source === "instructions")?.items?.find((item) => item.key === coreInstructions)
-        const previous = captured.get(event.sessionID)?.instructions
-        captured.set(event.sessionID, {
-          kind,
-          model: `${event.model.providerID}/${event.model.id}`,
-          modelID: event.model.id,
-          agentSystem: agent.data.system,
-          base: first?.text,
-          parts,
-          instructions: core && (previous?.text === core.text ? previous : {
-            text: core.text,
-            sources: captureInstructionSources(core.text),
-          }),
-        })
+    const hook = (kind: string) => async (event: SessionHooks["context"]) => {
+      const { system: agentSystem } = (await ctx.agent.get({ agentID: event.agent })).data
+      const prompt = await promptFor(event.model.id, agentSystem)
+      const first = event.system[0]
+      if (prompt && first) event.system[0] = { ...first, text: prompt.text }
+      if (kind !== "context") return
+      const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agentSystem)
+      const core = parts.flatMap((part) => part.items ?? []).find((item) => item.key === coreInstructions)
+      const previous = captured.get(event.sessionID)
+      const history = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
+      const updatedKeys = new Set<string>()
+      for (const message of history ?? []) {
+        if (message.type === "system" && message.metadata?.notice === "instructions" && Array.isArray(message.metadata.instructionSources)) {
+          for (const key of message.metadata.instructionSources) if (typeof key === "string") updatedKeys.add(key)
+        }
       }
+      captured.set(event.sessionID, {
+        kind,
+        agentID: event.agent,
+        model: { providerID: event.model.providerID, modelID: event.model.id },
+        parts,
+        historyStart: history?.[0]?.id,
+        historyKnown: history !== undefined,
+        mcpNotices: noticesFor(history, mcp).map(({ text }) => ({ text })),
+        updatedKeys,
+        instructionSources: core && (previous?.historyStart === history?.[0]?.id && previous?.parts.some((part) => part.items?.some((item) => item.key === coreInstructions && item.text === core.text))
+          ? previous.instructionSources : await captureInstructionSources(core.text)),
+      })
+    }
 
-    // Re-read what can change between requests, so the preview is current when the command runs.
-    const refresh = async (sessionID: string, found: Entry): Promise<Captured["parts"]> => {
-      const parts = found.parts.map((part) => ({ ...part }))
-      if (parts[0]) {
-        const prompt = await promptFor(found.modelID, found.agentSystem)
-        parts[0] = {
-          ...parts[0],
-          text: prompt?.text ?? found.base ?? parts[0].text,
-          source: prompt ? `prompts/${prompt.file}` : found.agentSystem ? "agent system" : "built-in default",
+    const observe = async (event: SessionHooks["http.request"] | SessionHooks["experimental.ws.send"]) => {
+      if (event.kind !== "primary") return
+      const seq = ++sendSequence
+      const id = event.sessionID
+      pending.set(id, seq)
+      outbound.delete(id)
+      const baseline = captured.get(id)
+      const model = `${event.model.providerID}/${event.model.id}`
+      try {
+        const text = "frame" in event ? event.frame : await event.request.clone().text()
+        const payload = JSON.parse(text)
+        const parts = baseline && modelLabel(baseline.model) === model ? baseline.parts : []
+        const proof = promptDigests(payload, parts.map((part) => part.text))
+        if (!proof || pending.get(id) !== seq) return
+        const digests = new Map<string, string>()
+        for (const [i, part] of parts.entries()) {
+          if (i === 0 && proof.mapped[i]) digests.set("base", proof.mapped[i])
+          if (proof.blocks[i] !== "match") continue
+          if (i === 0) digests.set("base", digest(part.text))
+          if (part.source === "model identity") digests.set("identity", digest(part.text))
+          if (part.text !== part.items?.map((item) => item.text).join("\n\n")) continue
+          for (const item of part.items ?? []) {
+            if (baseline?.historyKnown && !baseline.updatedKeys.has(item.key)) digests.set(itemKey(item.key), digest(item.text))
+            else if (item.key === mcp && baseline?.historyStart && baseline.mcpNotices.length
+              && includesInOrder(proof.notices, baseline.mcpNotices.map(({ text }) => digest(text)))) {
+              const sent = replayMcpGuidance(item.text, baseline.mcpNotices)
+              if (sent !== undefined) digests.set(itemKey(item.key), digest(sent))
+            }
+          }
         }
+        outbound.set(id, { model, digests })
+      } catch {
+        // Unsupported transport payloads cannot verify the preview.
+      } finally {
+        if (pending.get(id) === seq) pending.delete(id)
       }
-      const entries = await ctx.session.instructions.entry.list({ sessionID }).catch(() => undefined)
-      const index = parts.findIndex((part) => part.source === "instructions")
-      if (index >= 0 && (found.instructions || entries?.length)) {
-        const part = parts[index]
-        let items = [...(part.items ?? [])]
-        if (found.instructions) {
-          const text = await refreshInstructionSources(await found.instructions.sources)
-          items = items.flatMap((item) => item.key === coreInstructions ? (text ? [{ ...item, text }] : []) : [item])
-        }
-        for (const entry of entries ?? []) {
-          if (entry.key === coreInstructions) continue
-          const text = typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value)
-          const at = items.findIndex((item) => item.key === entry.key)
-          if (at >= 0) items[at] = { key: entry.key, text }
-          else items.push({ key: entry.key, text })
-        }
-        const text = part.items && part.text !== part.items.map((item) => item.text).join("\n\n")
-          ? part.text
-          : items.map((item) => item.text).join("\n\n")
-        parts[index] = { ...part, text, items }
-      }
-      return parts
     }
 
     await ctx.session.hook("context", hook("context"))
     await ctx.session.hook("compaction", hook("compaction"))
     await ctx.session.hook("generate", hook("generate"))
+    await ctx.session.hook("http.request", observe)
+    await ctx.session.hook("experimental.ws.send", observe)
     await ctx.rpc.register(Definition, {
-      preview: async (input): Promise<Preview> => {
-        if (input.sessionID) {
-          const found = captured.get(input.sessionID)
-          if (found) return { captured: true, kind: found.kind, model: found.model, parts: await refresh(input.sessionID, found) }
-        }
-        const sessionID = input.sessionID
-        const session = sessionID ? await ctx.session.get({ sessionID }) : undefined
-        const model = input.model ?? (session?.model && { providerID: session.model.providerID, modelID: session.model.id })
-        const agentID = session?.agent
-        const [agentSystem, instructions, entries] = await Promise.all([
-          agentID ? ctx.agent.get({ agentID }).then((result) => result.data.system) : undefined,
-          localInstructions(ctx.location.directory, ctx.location.project.directory),
-          sessionID ? ctx.session.instructions.entry.list({ sessionID }).catch(() => []) : [],
+      preview: async ({ sessionID, model: selected }): Promise<Preview> => {
+        const found = sessionID ? captured.get(sessionID) : undefined
+        const latest = sessionID ? outbound.get(sessionID) : undefined
+        const [session, history, entries, core] = await Promise.all([
+          sessionID ? ctx.session.get({ sessionID }).catch(() => undefined) : undefined,
+          sessionID ? ctx.session.context({ sessionID }).catch(() => undefined) : undefined,
+          sessionID ? ctx.session.instructions.entry.list({ sessionID }).catch(() => undefined) : [],
+          refreshCore(ctx),
         ])
-        // Without an identified agent, a matching file is a candidate, not necessarily the active system prompt.
-        const prompt = model && await promptFor(model.modelID, agentSystem)
-        const parts: Captured["parts"] = []
-        if (agentSystem) parts.push({ source: "agent system", text: agentSystem })
-        else if (prompt) parts.push({ source: `prompts/${prompt.file}${agentID ? "" : " (candidate)"}`, text: prompt.text })
-        const items = [
-          ...(instructions ? [{ key: coreInstructions, text: instructions }] : []),
-          ...entries.filter((entry) => entry.key !== coreInstructions).map((entry) => ({
-            key: entry.key,
-            text: typeof entry.value === "string" ? entry.value : JSON.stringify(entry.value),
-          })),
-        ]
-        if (items.length) parts.push({ source: "instructions", text: items.map((item) => item.text).join("\n\n"), items })
-        return { captured: false, kind: "partial", model: model ? `${model.providerID}/${model.modelID}` : "", parts }
+        const model = selected ?? (session?.model && { providerID: session.model.providerID, modelID: session.model.id }) ?? found?.model
+        const agentID = session?.agent ?? found?.agentID
+        const agent = agentID ? await ctx.agent.get({ agentID }).then((result) => result.data, () => undefined) : undefined
+        const prompt = model && !agent?.system ? await promptFor(model.modelID) : undefined
+        const sameSelection = Boolean(found && found.agentID === agentID && modelLabel(model) === modelLabel(found.model))
+        const snapshot = found?.parts.flatMap((part) => part.items ?? []) ?? []
+        const snapshotMap = new Map(snapshot.map((item) => [item.key, item.text]))
+
+        const [knownFiles, skills, identity] = await Promise.all([
+          found?.instructionSources && refreshInstructionFiles(found.instructionSources),
+          session && agent?.permissions && refreshSkills(ctx, [...agent.permissions, ...(session.permissions ?? [])]),
+          model && found?.parts.some((part) => part.source === "model identity") && modelIdentity(ctx, model),
+        ])
+        if (skills !== undefined) core.set("core/skill-guidance", skills)
+        const local = await localInstructions(ctx.location.directory, ctx.location.project.directory, knownFiles?.files)
+        const files = [knownFiles?.text, local].filter(Boolean).join("\n\n")
+        if (files || knownFiles?.complete) core.set(coreInstructions, files)
+
+        const mcpNotices = noticesFor(history, mcp)
+        // A hook's instruction items are the active epoch's initial values, not the latest deltas.
+        const baseline = sameSelection && found?.historyStart && found.historyStart === history?.[0]?.id
+          ? snapshotMap.get(mcp) ?? "" : undefined
+        const mcpText = replayMcpGuidance(baseline, mcpNotices.map(({ text }) => ({ text })))
+        if (mcpText !== undefined) core.set(mcp, mcpText)
+        const catalogText = latestFullNotice(history, catalog, catalogReplacement,
+          "The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.")
+        if (catalogText !== undefined) core.set(catalog, catalogText)
+        const machineText = latestFullNotice(history, machineKey, "The available machines have changed. This list supersedes the previous available machines list.\n",
+          "Other machines are no longer available. Do not use any previously listed machine.")
+        if (machineText !== undefined) core.set(machineKey, machineText)
+        const environment = latestFullNotice(history, environmentKey, "The environment you are running in is now:\n")
+        if (environment?.includes(`\n  Working directory: ${ctx.location.directory}\n`) && environment.endsWith("</env>")) {
+          core.set(environmentKey, `Here is some useful information about the environment you are running in:\n${environment}`)
+        }
+
+        const currentHash = (key: string, text: string, uncertain = false): Item["verification"] => {
+          if (!text || uncertain || !latest || modelLabel(model) !== latest.model) return "unverified"
+          const hash = digest(text)
+          const previous = latest.digests.get(key)
+          if (previous === hash) return undefined
+          return previous ? "different" : "unverified"
+        }
+
+        const parts: Parts = []
+        if (agent?.system) parts.push({ source: "agent system", text: agent.system, verification: currentHash("base", agent.system) })
+        else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, verification: currentHash("base", prompt.text, !agent) })
+        else parts.push({ source: "built-in default", ...unavailable })
+        const instructionPart = found?.parts.find((part) => part.source === "instructions")
+        const entryMap = new Map(entries?.map(({ key, value }) => {
+          const item = entryItem(key, value)
+          return [item.key, item.text]
+        }))
+        const items: Item[] = []
+        const candidates = new Set([...snapshotMap.keys(), ...core.keys(), ...entryMap.keys(), ...(mcpNotices.length ? [mcp] : [])])
+        for (const key of candidates) {
+          const text = key.startsWith("api/") ? entries && (entryMap.get(key) ?? "") : core.get(key)
+          if (text === "") {
+            if (latest?.model === modelLabel(model) && latest?.digests.has(itemKey(key))) {
+              items.push({ key, text: "", verification: "different" })
+            }
+            continue
+          }
+          if (text === undefined) items.push({ key, ...unavailable })
+          else items.push({ key, text, verification: currentHash(itemKey(key), text, key === coreInstructions && !knownFiles?.complete) })
+        }
+        const text = items.map((item) => item.text).filter(Boolean).join("\n\n")
+        if (items.length || instructionPart) parts.push({ source: "instructions", text, items, verification: items.length ? undefined : "unverified" })
+        for (const part of found?.parts.slice(1) ?? []) {
+          if (part.source === "instructions") continue
+          if (part.source === "model identity" && identity) {
+            parts.splice(1, 0, { source: part.source, text: identity, verification: currentHash("identity", identity) })
+          } else parts.push({ source: part.source, ...unavailable })
+        }
+        const result = { model: modelLabel(model), parts }
+        return found ? { captured: true, kind: found.kind, ...result } : { captured: false, kind: "partial", ...result }
       },
     })
   },

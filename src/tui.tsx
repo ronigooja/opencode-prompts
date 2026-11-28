@@ -23,6 +23,7 @@ const fmt = (value: number) => value.toLocaleString("en-US")
 const encoder = new TextEncoder()
 const estimateTokens = (text: string) => Math.ceil(encoder.encode(text).length / 4)
 const tokenLabel = (tokens: number) => `≈ ${fmt(tokens)} ${tokens === 1 ? "token" : "tokens"}`
+const verificationLabel = (status?: string) => status === "different" ? "Differs from latest request" : "Not verified"
 const measure = (text: string) => {
   const lines = text === "" ? 0 : text.split("\n").length
   return `${tokenLabel(estimateTokens(text))} · ${fmt(lines)} ${lines === 1 ? "line" : "lines"}`
@@ -128,9 +129,6 @@ export default Plugin.define({
               <text fg={theme.text.base} wrapMode="none" truncate>{result.model}</text>
               <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>{result.parts.length} blocks · {tokenLabel(total)}</text>
             </box>
-            <Show when={!result.captured}>
-              <text fg={theme.text.muted} wrapMode="none" truncate>Partial preview · No request captured</text>
-            </Show>
             <scrollbox
               ref={(element: ScrollBoxRenderable) => (scroll = element)}
               maxHeight={Math.max(6, dimensions().height - 8)}
@@ -154,6 +152,9 @@ export default Plugin.define({
                           {headOpen() ? "▼" : "▶"} [{partIndex()}]{" "}
                           <span style={{ fg: badge(part.source, head()), attributes: TextAttributes.BOLD }}>{part.source}</span>{" "}
                           <span style={{ fg: ink(head(), theme.text.muted) }}>{measure(part.text)}</span>
+                          <Show when={part.verification}>
+                            <span style={{ fg: ink(head(), theme.text.muted) }}> · {verificationLabel(part.verification)}</span>
+                          </Show>
                         </text>
                       </box>
                       <Show when={headOpen()}>
@@ -175,6 +176,9 @@ export default Plugin.define({
                                   <text fg={ink(row(), theme.text.base)} wrapMode="none" truncate>
                                     {itemOpen() ? "▼" : "▶"} {item.key}{" "}
                                     <span style={{ fg: ink(row(), theme.text.muted) }}>{measure(item.text)}</span>
+                                    <Show when={item.verification}>
+                                      <span style={{ fg: ink(row(), theme.text.muted) }}> · {verificationLabel(item.verification)}</span>
+                                    </Show>
                                   </text>
                                 </box>
                                 <Show when={itemOpen()}>

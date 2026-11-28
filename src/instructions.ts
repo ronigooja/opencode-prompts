@@ -46,17 +46,25 @@ export async function captureInstructionSources(text: string): Promise<Source[]>
 }
 
 export async function refreshInstructionSources(sources: Source[]) {
-  const rendered = await Promise.all(sources.map(async (source) => {
-    if (!("file" in source)) return source.captured
-    const content = await readLocal(source.file)
-    if (content === null) return undefined
-    if (content === undefined) return source.captured
-    return render(source.file, content)
-  }))
-  return rendered.filter((text) => text !== undefined).join(separator)
+  return (await refreshInstructionFiles(sources, true)).text
 }
 
-export async function localInstructions(directory: string, project: string) {
+export async function refreshInstructionFiles(sources: Source[], keepCaptured = false) {
+  const rendered = await Promise.all(sources.map(async (source) => {
+    if (!("file" in source)) return source.captured ? { text: keepCaptured ? source.captured : "", unknown: true } : undefined
+    const content = await readLocal(source.file)
+    if (content === null) return undefined
+    if (content === undefined) return { text: keepCaptured ? source.captured : "", unknown: true }
+    return { text: render(source.file, content), file: source.file }
+  }))
+  return {
+    text: rendered.flatMap((block) => block?.text || []).join(separator),
+    files: new Set(rendered.flatMap((block) => block?.file ?? [])),
+    complete: !rendered.some((block) => block?.unknown),
+  }
+}
+
+export async function localInstructions(directory: string, project: string, exclude: ReadonlySet<string> = new Set()) {
   const within = (root: string, file: string) => {
     const relative = path.relative(root, file)
     return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
@@ -70,6 +78,7 @@ export async function localInstructions(directory: string, project: string) {
     }
   }
   const blocks = await Promise.all([...files].map(async (file) => {
+    if (exclude.has(file)) return undefined
     const content = await readLocal(file)
     return typeof content === "string" ? render(file, content) : undefined
   }))

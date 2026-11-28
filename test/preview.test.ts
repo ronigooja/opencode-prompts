@@ -25,7 +25,8 @@ test("preview works on the home screen and in a session without invoking a reque
       session: {
         hook: () => {},
         get: async () => ({ agent: "test-agent", model: { providerID: "provider", id: "test" } }),
-        instructions: { entry: { list: async () => [{ key: "session/rules", value: "session rules" }] } },
+        context: async () => [],
+        instructions: { entry: { list: async () => [{ key: "rules", value: "session rules" }] } },
       },
       agent: { get: async () => ({ data: { system: "agent override" } }) },
     }
@@ -48,4 +49,82 @@ test("preview works on the home screen and in a session without invoking a reque
     else process.env.OPENCODE_CONFIG_DIR = previous
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test("verifies blocks against primary outbound requests and refreshes MCP and API instructions", async () => {
+  type Hook = (event: unknown) => Promise<void>
+  const hooks = new Map<string, Hook>()
+  const render = (name: string) => `  <server name="${name}">\n    ${name} rules\n  </server>`
+  const baseline = `<mcp_instructions>\n${render("browser_cli")}\n</mcp_instructions>`
+  const expected = `<mcp_instructions>\n${render("agent_browser")}\n</mcp_instructions>`
+  const api = '<context key="test">\nold\n</context>'
+  const history: unknown[] = [{ id: "start", type: "user" }]
+  let agentSystem = "old base"
+  let entries = [{ key: "test", value: "old" }]
+  let preview!: (input: { sessionID: string }) => Promise<Preview>
+  const ctx = {
+    location: { directory: "/tmp", project: { directory: "/tmp" } },
+    rpc: { register: (_: unknown, methods: { preview: typeof preview }) => { preview = methods.preview } },
+    session: {
+      hook: (key: string, run: Hook) => { hooks.set(key, run) },
+      get: async () => ({ agent: "build" }),
+      context: async () => history,
+      instructions: { entry: { list: async () => entries } },
+    },
+    agent: { get: async () => ({ data: { system: agentSystem } }) },
+    reference: { list: async () => ({ data: [] }) },
+  }
+  await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
+  const sessionID = "test"
+  const parts = [{ key: "core/mcp-guidance", text: baseline }, { key: "api/test", text: api }]
+  const instructions = parts.map(({ text }) => text).join("\n\n")
+  const model = { providerID: "provider", id: "test" }
+  const context = {
+    sessionID, agent: "build", model,
+    system: [{ text: agentSystem }, { text: instructions, metadata: { experimental: { instructions: parts } } }],
+  }
+  const request = (texts: string[]) => new Request("https://example.test/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ messages: texts.map((content) => ({ role: "system", content })) }),
+  })
+  await hooks.get("context")!(context)
+  const event = { sessionID, model, kind: "primary", request: request([agentSystem, instructions]) }
+  await hooks.get("http.request")!(event)
+  assert.equal(event.request.bodyUsed, false)
+  await hooks.get("http.request")!({ ...event, kind: "title", request: request(["title"]) })
+  let result = await preview({ sessionID })
+  assert.equal(result.parts[0].verification, undefined)
+  assert.equal(result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")?.verification, undefined)
+
+  history.push({ id: "next", type: "system", metadata: { notice: "instructions", instructionSources: ["core/mcp-guidance"] }, text: [
+    "New MCP server instructions are available in addition to those previously listed:", render("agent_browser"),
+    "Instructions for the following MCP servers are no longer available: browser_cli.",
+  ].join("\n") })
+  agentSystem = "new base"
+  entries = []
+  result = await preview({ sessionID })
+  assert.equal(result.parts[0].verification, "different")
+  const item = result.parts[1].items?.find(({ key }) => key === "core/mcp-guidance")
+  assert.equal(item?.text, expected)
+  assert.equal(item?.verification, "different")
+  assert.deepEqual(result.parts[1].items?.find(({ key }) => key === "api/test"), { key: "api/test", text: "", verification: "different" })
+
+  await hooks.get("context")!(context)
+  const replayed = new Request("https://example.test/v1/responses", { method: "POST", body: JSON.stringify({
+    instructions: `${context.system[0].text}\n${instructions}`,
+    input: [{ role: "user", content: "not retained" }, { type: "message", role: "developer", content: (history[1] as { text: string }).text }],
+  }) })
+  await hooks.get("http.request")!({ ...event, request: replayed })
+  const verified = (await preview({ sessionID })).parts[1].items?.find(({ key }) => key === "core/mcp-guidance")
+  assert.deepEqual(verified, { key: "core/mcp-guidance", text: expected, verification: undefined })
+
+  history.splice(0, history.length, { id: "after-compaction", type: "user" }, history[1])
+  const withoutBaseline = (await preview({ sessionID })).parts[1].items?.find(({ key }) => key === "core/mcp-guidance")
+  assert.deepEqual(withoutBaseline, { key: "core/mcp-guidance", text: "", verification: "unverified" })
+
+  await hooks.get("experimental.ws.send")!({ ...event, frame: JSON.stringify({ type: "response.create", instructions: `${context.system[0].text}\n${instructions}` }) })
+  assert.equal((await preview({ sessionID })).parts[0].verification, "different")
+  const unsupported = { ...event, frame: JSON.stringify({ type: "other" }) }
+  await hooks.get("experimental.ws.send")!(unsupported)
+  assert.equal((await preview({ sessionID })).parts[0].verification, "unverified")
 })

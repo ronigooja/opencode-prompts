@@ -1,10 +1,12 @@
 import { Rpc } from "@opencode/plugin"
 import { z } from "zod"
 
+const Verification = z.enum(["different", "unverified"])
 const PreviewPart = z.object({
   text: z.string(),
   source: z.string(),
-  items: z.array(z.object({ key: z.string(), text: z.string() })).optional(),
+  verification: Verification.optional(),
+  items: z.array(z.object({ key: z.string(), text: z.string(), verification: Verification.optional() })).optional(),
 })
 
 const Preview = z.discriminatedUnion("captured", [
