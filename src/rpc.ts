@@ -7,7 +7,7 @@ const PreviewPart = z.object({
   text: z.string(),
   source: z.string(),
   ...Provenance,
-  items: z.array(z.object({ key: z.string(), text: z.string(), ...Provenance })).optional(),
+  items: z.array(z.object({ key: z.string(), text: z.string(), requestText: z.string().optional(), ...Provenance })).optional(),
 })
 
 const Preview = z.discriminatedUnion("captured", [

@@ -6,7 +6,7 @@ import { Definition } from "./rpc.ts"
 
 type Cursor = { part: number; item?: number }
 
-const sourceKinds = ["override", "default", "identity", "instructions", "agent", "plugin"] as const
+const sourceKinds = ["override", "default", "identity", "instructions", "agent", "plugin", "tools"] as const
 
 const sourceKind = (source: string) => {
   if (source.startsWith("built-in")) return "default"
@@ -14,6 +14,7 @@ const sourceKind = (source: string) => {
   if (source === "instructions") return "instructions"
   if (source === "agent system") return "agent"
   if (source === "plugin") return "plugin"
+  if (source === "tools") return "tools"
   return "override"
 }
 
@@ -66,7 +67,7 @@ export default Plugin.define({
             return [head, ...(part.items ?? []).map((_, item) => ({ part: index, item }))]
           }),
         )
-        const total = result.parts.reduce((sum, part) => sum + (part.verification === "from-request" ? 0 : estimateTokens(part.text)), 0)
+        const total = result.parts.reduce((sum, part) => sum + (part.verification === "from-request" || part.source === "tools" ? 0 : estimateTokens(part.text)), 0)
         const isSelected = (row: Cursor) => idOf(row) === idOf(cursor())
         const ink = (row: Cursor, color: string) => (isSelected(row) ? theme.text.action.primary.focused : color)
         const rowBg = (row: Cursor) => (isSelected(row) ? theme.background.action.primary.focused : undefined)
@@ -166,7 +167,9 @@ export default Plugin.define({
                         <text fg={ink(head(), theme.text.base)} wrapMode="none" truncate>
                           {headOpen() ? "▼" : "▶"} [{partIndex()}]{" "}
                           <span style={{ fg: badge(part.source, head()), attributes: TextAttributes.BOLD }}>{part.source}</span>{" "}
-                          <span style={{ fg: ink(head(), theme.text.muted) }}>{measure(part.text)}</span>
+                          <span style={{ fg: ink(head(), theme.text.muted) }}>{part.source === "tools"
+                            ? `${fmt(part.items?.length ?? 0)} tools`
+                            : measure(part.text)}</span>
                           <Show when={verificationLabel(part.verification)}>
                             {(label) => <span style={{ fg: ink(head(), theme.text.muted) }}> · {label()}</span>}
                           </Show>
@@ -198,7 +201,16 @@ export default Plugin.define({
                                 </box>
                                 <Show when={itemOpen()}>
                                   <box paddingLeft={5}>
+                                    <Show when={part.source === "tools" && item.captured}>
+                                      <text fg={theme.text.base}>Prepared by OpenCode</text>
+                                    </Show>
                                     <text fg={theme.text.muted} wrapMode="word">{item.text || "(empty)"}</text>
+                                    <Show when={item.requestText}>
+                                      {(text) => <>
+                                        <text fg={theme.text.base}>From latest request</text>
+                                        <text fg={theme.text.muted} wrapMode="word">{text()}</text>
+                                      </>}
+                                    </Show>
                                   </box>
                                 </Show>
                               </>

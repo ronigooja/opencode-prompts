@@ -6,6 +6,7 @@ import { captureInstructionSources, localInstructions, refreshInstructionFiles }
 import { replayMcpGuidance } from "./mcp-guidance.ts"
 import { promptFor } from "./prompt.ts"
 import { Definition, type Preview } from "./rpc.ts"
+import { inspectTools, previewTools } from "./tools.ts"
 import { digest, inspectPrompt } from "./verify.ts"
 
 type Parts = Preview["parts"]
@@ -72,6 +73,7 @@ type Entry = {
   agentID: string
   model: Model
   parts: Parts
+  tools?: SessionHooks["context"]["tools"]
   historyStart?: string
   updatedKeys: ReadonlySet<string>
   historyKnown: boolean
@@ -81,6 +83,7 @@ type Entry = {
 }
 type Outbound = {
   digests: Map<string, string>
+  tools?: ReturnType<typeof previewTools>
   texts?: Map<string, string>
   extra?: string[]
   complete?: boolean
@@ -109,6 +112,7 @@ export default Plugin.define({
       const first = event.system[0]
       if (prompt && first) event.system[0] = { ...first, text: prompt.text }
       if (kind !== "context") return
+      const tools = event.tools && structuredClone(event.tools)
       const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agentSystem)
       const core = parts.flatMap((part) => part.items ?? []).find((item) => item.key === coreInstructions)
       const previous = captured.get(event.sessionID)
@@ -124,6 +128,7 @@ export default Plugin.define({
         agentID: event.agent,
         model: { providerID: event.model.providerID, modelID: event.model.id },
         parts,
+        tools,
         historyStart: history?.[0]?.id,
         historyKnown: history !== undefined,
         mcpNotices: noticesFor(history, mcp).map(({ text }) => ({ text })),
@@ -141,14 +146,18 @@ export default Plugin.define({
       pending.set(id, seq)
       const baseline = captured.get(id)
       const model = `${event.model.providerID}/${event.model.id}`
+      const toolBaseline = baseline && modelLabel(baseline.model) === model && baseline.agentID === event.agent ? baseline.tools : undefined
       // A primary send can be observed even when its payload cannot be compared.
-      outbound.set(id, { digests: new Map() })
+      outbound.set(id, { digests: new Map(), tools: previewTools(toolBaseline, undefined) })
       try {
         const text = "frame" in event ? event.frame : await event.request.clone().text()
+        if (pending.get(id) !== seq) return
         const payload = JSON.parse(text)
+        const tools = previewTools(toolBaseline, inspectTools(payload))
+        outbound.set(id, { digests: new Map(), tools })
         const parts = baseline && modelLabel(baseline.model) === model ? baseline.parts : []
         const inspected = inspectPrompt(payload, parts.map((part) => part.text))
-        if (!inspected || pending.get(id) !== seq) return
+        if (!inspected) return
         const { proof, extra, overlap, ambiguous, incomplete } = inspected
         const digests = new Map<string, string>()
         const texts = new Map<string, string>()
@@ -182,7 +191,7 @@ export default Plugin.define({
           }
         }
         const attributableExtra = !incomplete && !overlap && parts.length > 0 && proof.blocks.every((block) => block === "match")
-        outbound.set(id, { digests, texts, extra: attributableExtra ? extra : [], complete, uncertain })
+        outbound.set(id, { digests, tools, texts, extra: attributableExtra ? extra : [], complete, uncertain })
       } catch {
         // Unsupported transport payloads cannot verify the preview.
       } finally {
@@ -298,6 +307,7 @@ export default Plugin.define({
         }
         if (!displayedWorktree) addWorktree()
         for (const text of latest.extra ?? []) parts.push({ source: "outbound system", text, verification: "from-request" })
+        if (latest.tools) parts.push(latest.tools)
         const result = { model: modelLabel(model), parts }
         return found ? { captured: true, kind: found.kind, ...result } : { captured: false, kind: "partial", ...result }
       },

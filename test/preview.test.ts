@@ -63,6 +63,52 @@ test("preview stays empty until the session has a primary outbound request", asy
   }
 })
 
+test("captures tools from HTTP and WebSocket independently of system prompt verification", async () => {
+  const hooks = new Map<string, (event: unknown) => Promise<void>>()
+  const model = { providerID: "provider", id: "test" }
+  let preview!: (input: { sessionID: string }) => Promise<Preview>
+  const ctx = {
+    location: { directory: "/tmp", project: { directory: "/tmp" } },
+    rpc: { register: (_: unknown, methods: { preview: typeof preview }) => { preview = methods.preview } },
+    session: {
+      hook: (key: string, run: (event: unknown) => Promise<void>) => { hooks.set(key, run) },
+      get: async () => ({ agent: "build", model }),
+      context: async () => [],
+      instructions: { entry: { list: async () => [] } },
+    },
+    agent: { get: async () => ({ data: { system: "base" } }) },
+  }
+  await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
+  const event = { sessionID: "tools", agent: "build", model, kind: "primary" }
+  const input = { type: "object" }
+  const tools = { read: { description: "Read", input }, missing: { description: "Absent", input } }
+  await hooks.get("context")!({ ...event, system: [{ text: "base" }], tools })
+  tools.read.description = "Mutated after capture"
+  const wire = { type: "function", name: "read", description: "Read", parameters: input }
+  const request = new Request("https://example.test/v1/responses", { method: "POST", body: JSON.stringify({ tools: [wire] }) })
+  await hooks.get("http.request")!({ ...event, request })
+  assert.equal(request.bodyUsed, false)
+  const toolPart = async () => (await preview(event)).parts.find(({ source }) => source === "tools")
+  assert.deepEqual((await toolPart())?.items?.map(({ key, verification }) => [key, verification]), [
+    ["read", undefined], ["missing", "not-in-request"],
+  ])
+  assert.deepEqual(JSON.parse((await toolPart())!.items![0].requestText!), wire)
+
+  await hooks.get("experimental.ws.send")!({ ...event, frame: JSON.stringify({ type: "response.create", tools: [
+    { ...wire, name: "extra" }, { ...wire, description: "Changed" },
+  ] }) })
+  assert.deepEqual((await toolPart())?.items?.map(({ key, verification }) => [key, verification]), [
+    ["read", "different"], ["missing", "not-in-request"], ["extra", "from-request"],
+  ])
+
+  await hooks.get("experimental.ws.send")!({ ...event, frame: "not JSON" })
+  assert.deepEqual((await toolPart())?.items?.map(({ verification }) => verification), ["unverified", "unverified"])
+  await hooks.get("experimental.ws.send")!({ ...event, model: { ...model, id: "other" }, frame: JSON.stringify({
+    type: "response.create", tools: [wire],
+  }) })
+  assert.deepEqual((await toolPart())?.items?.map(({ key, verification }) => [key, verification]), [["read", "from-request"]])
+})
+
 test("refreshes environment and built-in worktree guidance against the latest exit capture", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "preview-environment-"))
   const previous = process.env.TMPDIR
