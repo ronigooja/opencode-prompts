@@ -201,15 +201,11 @@ export default Plugin.define({
                                 </box>
                                 <Show when={itemOpen()}>
                                   <box paddingLeft={5}>
-                                    <Show when={part.source === "tools" && item.captured}>
-                                      <text fg={theme.text.base}>Prepared by OpenCode</text>
-                                    </Show>
                                     <text fg={theme.text.muted} wrapMode="word">{item.text || "(empty)"}</text>
                                     <Show when={item.requestText}>
-                                      {(text) => <>
-                                        <text fg={theme.text.base}>From latest request</text>
+                                      {(text) => <box marginTop={1}>
                                         <text fg={theme.text.muted} wrapMode="word">{text()}</text>
-                                      </>}
+                                      </box>}
                                     </Show>
                                   </box>
                                 </Show>
