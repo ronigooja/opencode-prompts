@@ -14,9 +14,13 @@ const json = (value: unknown) => JSON.stringify(value, null, 2)
 
 export function inspectTools(payload: unknown): SentTools | undefined {
   if (!record(payload) || (payload.type !== undefined && payload.type !== "response.create")) return
-  if (!Array.isArray(payload.tools)) return
+  const tools = Array.isArray(payload.tools) ? payload.tools : undefined
+  const functions = Array.isArray(payload.functions) ? payload.functions : undefined
+  if (!tools && !functions) return
   const items: SentTool[] = []
-  let complete = payload.previous_response_id == null && payload.previous_interaction_id == null && payload.cachedContent == null
+  // Mixed modern/legacy fields are not evidence of a single authoritative list.
+  let complete = !(Object.hasOwn(payload, "tools") && Object.hasOwn(payload, "functions"))
+    && payload.previous_response_id == null && payload.previous_interaction_id == null && payload.cachedContent == null
   const add = (raw: unknown, group = "") => {
     if (!record(raw)) {
       complete = false
@@ -43,7 +47,8 @@ export function inspectTools(payload: unknown): SentTools | undefined {
       items.push({ key: `${group}${key}`, raw })
     }
   }
-  for (const tool of payload.tools) add(tool)
+  for (const tool of tools ?? []) add(tool)
+  for (const fn of functions ?? []) add(fn)
   return { items, complete }
 }
 
