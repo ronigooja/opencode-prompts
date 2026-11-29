@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import { renderEnvironment } from "../src/core-refresh.ts"
+import { digest } from "../src/verify.ts"
 import type { Preview } from "../src/rpc.ts"
 import plugin from "../src/server.ts"
 
@@ -31,7 +32,7 @@ test("preview stays empty until the session has a primary outbound request", asy
         context: async () => [],
         instructions: { entry: { list: async () => [{ key: "rules", value: "session rules" }] } },
       },
-      agent: { get: async () => ({ data: { system: "agent override" } }) },
+      agent: { get: async ({ agentID }: { agentID: string }) => ({ data: agentID === "file-agent" ? {} : { system: "agent override" } }) },
     }
     await plugin.setup(ctx as unknown as Parameters<typeof plugin.setup>[0])
 
@@ -56,6 +57,12 @@ test("preview stays empty until the session has a primary outbound request", asy
     assert.equal(session.model, "provider/test")
     assert.equal(session.parts[0].text, "agent override")
     assert.match(session.parts[1].text, /updated rules[\s\S]*session rules/)
+
+    const system = [{ type: "text", text: "original", metadata: { keep: true } }]
+    await hooks.get("context")!({ ...event, sessionID: "file-session", agent: "file-agent", system })
+    assert.deepEqual(system[0], { type: "text", text: "model override", metadata: {
+      keep: true, "ronigooja.prompts.file": { name: "test.txt", digest: digest("model override") },
+    } })
   } finally {
     if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
     else process.env.OPENCODE_CONFIG_DIR = previous

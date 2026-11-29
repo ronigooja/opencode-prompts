@@ -110,7 +110,14 @@ export default Plugin.define({
       const { system: agentSystem } = (await ctx.agent.get({ agentID: event.agent })).data
       const prompt = await promptFor(event.model.id, agentSystem)
       const first = event.system[0]
-      if (prompt && first) event.system[0] = { ...first, text: prompt.text }
+      if (prompt && first) event.system[0] = {
+        ...first,
+        text: prompt.text,
+        metadata: {
+          ...first.metadata,
+          "ronigooja.prompts.file": { name: prompt.file, digest: digest(prompt.text) },
+        },
+      }
       if (kind !== "context") return
       const tools = event.tools && structuredClone(event.tools)
       const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agentSystem)
