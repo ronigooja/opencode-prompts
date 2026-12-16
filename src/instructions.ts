@@ -1,8 +1,8 @@
 import { readFile, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
-import { configDir } from "./prompt.ts"
 
+const configDir = () => process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "opencode")
 const header = "Instructions from: "
 const separator = "\n\n"
 const render = (file: string, content: string) => `${header}${file}\n${content}`

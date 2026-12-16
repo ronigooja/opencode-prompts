@@ -4,7 +4,6 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import { renderEnvironment } from "../src/core-refresh.ts"
-import { digest } from "../src/verify.ts"
 import type { Preview } from "../src/rpc.ts"
 import plugin from "../src/server.ts"
 
@@ -28,7 +27,7 @@ test("preview stays empty until the session has a primary outbound request", asy
       rpc: { register: (_: unknown, methods: { preview: typeof preview }) => { preview = methods.preview } },
       session: {
         hook: (key: string, run: (event: unknown) => Promise<void>) => { hooks.set(key, run) },
-        get: async () => { reads++; return { agent: "test-agent", model: { providerID: "provider", id: "test" } } },
+        get: async ({ sessionID }: { sessionID: string }) => { reads++; return { agent: sessionID === "file-session" ? "file-agent" : "test-agent", model: { providerID: "provider", id: "test" } } },
         context: async () => [],
         instructions: { entry: { list: async () => [{ key: "rules", value: "session rules" }] } },
       },
@@ -59,10 +58,13 @@ test("preview stays empty until the session has a primary outbound request", asy
     assert.match(session.parts[1].text, /updated rules[\s\S]*session rules/)
 
     const system = [{ type: "text", text: "original", metadata: { keep: true } }]
-    await hooks.get("context")!({ ...event, sessionID: "file-session", agent: "file-agent", system })
-    assert.deepEqual(system[0], { type: "text", text: "model override", metadata: {
-      keep: true, "ronigooja.prompts.file": { name: "test.txt", digest: digest("model override") },
-    } })
+    const native = { ...event, sessionID: "file-session", agent: "file-agent" }
+    await hooks.get("context")!({ ...native, system })
+    assert.deepEqual(system[0], { type: "text", text: "original", metadata: { keep: true } })
+    await hooks.get("experimental.ws.send")!({ ...native, kind: "primary", frame: JSON.stringify({ type: "response.create", instructions: "original" }) })
+    assert.deepEqual((await preview({ sessionID: native.sessionID })).parts[0], { source: "built-in default", text: "original", captured: true })
+    const switched = await preview({ sessionID: native.sessionID, model: { ...model, modelID: "other" } })
+    assert.deepEqual(switched.parts[0], { source: "built-in default", text: "", verification: "unverified" })
   } finally {
     if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
     else process.env.OPENCODE_CONFIG_DIR = previous
@@ -219,7 +221,7 @@ test("verifies blocks against primary outbound requests and refreshes MCP and AP
     body: JSON.stringify({ messages: texts.map((content) => ({ role: "system", content })) }),
   })
   await hooks.get("context")!(context)
-  const event = { sessionID, model, kind: "primary", request: request([agentSystem, instructions]) }
+  const event = { sessionID, agent: context.agent, model, kind: "primary", request: request([agentSystem, instructions]) }
   await hooks.get("http.request")!(event)
   assert.equal(event.request.bodyUsed, false)
   await hooks.get("http.request")!({ ...event, kind: "title", request: request(["title"]) })

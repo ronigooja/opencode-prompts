@@ -4,7 +4,6 @@ import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { codeModeAvailable, isWorktreeGuidance, refreshCore, refreshSkills, refreshWorktreeGuidance } from "./core-refresh.ts"
 import { captureInstructionSources, localInstructions, refreshInstructionFiles } from "./instructions.ts"
 import { replayMcpGuidance } from "./mcp-guidance.ts"
-import { promptFor } from "./prompt.ts"
 import { Definition, type Preview } from "./rpc.ts"
 import { inspectTools, previewTools } from "./tools.ts"
 import { digest, inspectPrompt } from "./verify.ts"
@@ -23,9 +22,9 @@ const environmentReplacement = "The environment you are running in is now:\n"
 const unavailable = { text: "", verification: "unverified" } as const
 const status = (verification: Item["verification"]) => verification ? { verification } : {}
 
-export function previewParts(system: SessionHooks["context"]["system"], file?: string, agentSystem?: string): Parts {
+export function previewParts(system: SessionHooks["context"]["system"], agentSystem?: string): Parts {
   return system.map((part, index) => {
-    if (index === 0) return { text: part.text, source: file ? `prompts/${file}` : agentSystem ? "agent system" : "built-in default" }
+    if (index === 0) return { text: part.text, source: agentSystem ? "agent system" : "built-in default" }
     if (part.text.startsWith("# Your Model")) return { text: part.text, source: "model identity" }
     const experimental = part.metadata?.experimental
     const instructions = experimental && typeof experimental === "object" && "instructions" in experimental ? experimental.instructions : undefined
@@ -106,21 +105,10 @@ export default Plugin.define({
     let sendSequence = 0
     const pending = new Map<string, number>()
 
-    const hook = (kind: string) => async (event: SessionHooks["context"]) => {
+    const capture = async (event: SessionHooks["context"]) => {
       const { system: agentSystem } = (await ctx.agent.get({ agentID: event.agent })).data
-      const prompt = await promptFor(event.model.id, agentSystem)
-      const first = event.system[0]
-      if (prompt && first) event.system[0] = {
-        ...first,
-        text: prompt.text,
-        metadata: {
-          ...first.metadata,
-          "ronigooja.prompts.file": { name: prompt.file, digest: digest(prompt.text) },
-        },
-      }
-      if (kind !== "context") return
       const tools = event.tools && structuredClone(event.tools)
-      const parts = previewParts(event.system, first && prompt ? prompt.file : undefined, agentSystem)
+      const parts = previewParts(event.system, agentSystem)
       const core = parts.flatMap((part) => part.items ?? []).find((item) => item.key === coreInstructions)
       const previous = captured.get(event.sessionID)
       const history = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
@@ -131,7 +119,7 @@ export default Plugin.define({
         }
       }
       captured.set(event.sessionID, {
-        kind,
+        kind: "context",
         agentID: event.agent,
         model: { providerID: event.model.providerID, modelID: event.model.id },
         parts,
@@ -153,7 +141,8 @@ export default Plugin.define({
       pending.set(id, seq)
       const baseline = captured.get(id)
       const model = `${event.model.providerID}/${event.model.id}`
-      const toolBaseline = baseline && modelLabel(baseline.model) === model && baseline.agentID === event.agent ? baseline.tools : undefined
+      const matches = baseline && modelLabel(baseline.model) === model && baseline.agentID === event.agent
+      const toolBaseline = matches ? baseline.tools : undefined
       // A primary send can be observed even when its payload cannot be compared.
       outbound.set(id, { digests: new Map(), tools: previewTools(toolBaseline, undefined) })
       try {
@@ -162,7 +151,7 @@ export default Plugin.define({
         const payload = JSON.parse(text)
         const tools = previewTools(toolBaseline, inspectTools(payload))
         outbound.set(id, { digests: new Map(), tools })
-        const parts = baseline && modelLabel(baseline.model) === model ? baseline.parts : []
+        const parts = matches ? baseline.parts : []
         const inspected = inspectPrompt(payload, parts.map((part) => part.text))
         if (!inspected) return
         const { proof, extra, overlap, ambiguous, incomplete } = inspected
@@ -206,9 +195,7 @@ export default Plugin.define({
       }
     }
 
-    await ctx.session.hook("context", hook("context"))
-    await ctx.session.hook("compaction", hook("compaction"))
-    await ctx.session.hook("generate", hook("generate"))
+    await ctx.session.hook("context", capture)
     await ctx.session.hook("http.request", observe)
     await ctx.session.hook("experimental.ws.send", observe)
     await ctx.rpc.register(Definition, {
@@ -225,7 +212,6 @@ export default Plugin.define({
         const model = selected ?? (session?.model && { providerID: session.model.providerID, modelID: session.model.id }) ?? found?.model
         const agentID = session?.agent ?? found?.agentID
         const agent = agentID ? await ctx.agent.get({ agentID }).then((result) => result.data, () => undefined) : undefined
-        const prompt = model && !agent?.system ? await promptFor(model.modelID) : undefined
         const sameSelection = Boolean(found && found.agentID === agentID && modelLabel(model) === modelLabel(found.model))
         const snapshot = found?.parts.flatMap((part) => part.items ?? []) ?? []
         const snapshotMap = new Map(snapshot.map((item) => [item.key, item.text]))
@@ -269,10 +255,9 @@ export default Plugin.define({
 
         const parts: Parts = []
         if (agent?.system) parts.push({ source: "agent system", text: agent.system, ...status(currentHash("base", agent.system)) })
-        else if (prompt) parts.push({ source: `prompts/${prompt.file}`, text: prompt.text, ...status(currentHash("base", prompt.text, !agent)) })
         else {
-          const base = found?.parts[0]
-          parts.push({ source: base?.source ?? "built-in default", ...capturedFallback("base", base?.text) })
+          const base = sameSelection && found?.parts[0]?.source === "built-in default" ? found.parts[0] : undefined
+          parts.push({ source: "built-in default", ...capturedFallback("base", base?.text) })
         }
         const instructionPart = found?.parts.find((part) => part.source === "instructions")
         const entryMap = new Map(entries?.map(({ key, value }) => {
