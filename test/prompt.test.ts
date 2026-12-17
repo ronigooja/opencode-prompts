@@ -18,4 +18,7 @@ test("preview labels sources and preserves instruction metadata even when text d
     { text: "other", source: "plugin" },
   ])
   assert.equal(previewParts(parts, "agent")[0].source, "agent system")
+  assert.equal(previewParts(parts, undefined, "gpt-5")[0].source, "built-in default (gpt.txt)")
+  assert.equal(previewParts(parts, undefined, "GPT-Astra-1")[0].source, "built-in default (gpt-astra.txt)")
+  assert.equal(previewParts(parts, undefined, "claude-sonnet-5-5")[0].source, "built-in default (+ anthropic.txt)")
 })

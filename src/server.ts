@@ -22,9 +22,20 @@ const environmentReplacement = "The environment you are running in is now:\n"
 const unavailable = { text: "", verification: "unverified" } as const
 const status = (verification: Item["verification"]) => verification ? { verification } : {}
 
-export function previewParts(system: SessionHooks["context"]["system"], agentSystem?: string): Parts {
+// Mirrors OpenCode v2.4.1 plugin/optimize.ts, which selects the built-in prompt by model ID and leaves no metadata.
+export function builtinSource(modelID?: string) {
+  const id = modelID?.toLowerCase() ?? ""
+  if (id.includes("gpt")) return `built-in default (${id.includes("astra") ? "gpt-astra" : "gpt"}.txt)`
+  if (id.includes("claude")) return "built-in default (+ anthropic.txt)"
+  if (id.includes("kimi")) return "built-in default (kimi.txt)"
+  if (id.includes("trinity")) return "built-in default (trinity.txt)"
+  if (id.includes("muse")) return "built-in default (meta.txt)"
+  return "built-in default"
+}
+
+export function previewParts(system: SessionHooks["context"]["system"], agentSystem?: string, modelID?: string): Parts {
   return system.map((part, index) => {
-    if (index === 0) return { text: part.text, source: agentSystem ? "agent system" : "built-in default" }
+    if (index === 0) return { text: part.text, source: agentSystem ? "agent system" : builtinSource(modelID) }
     if (part.text.startsWith("# Your Model")) return { text: part.text, source: "model identity" }
     const experimental = part.metadata?.experimental
     const instructions = experimental && typeof experimental === "object" && "instructions" in experimental ? experimental.instructions : undefined
@@ -108,7 +119,7 @@ export default Plugin.define({
     const capture = async (event: SessionHooks["context"]) => {
       const { system: agentSystem } = (await ctx.agent.get({ agentID: event.agent })).data
       const tools = event.tools && structuredClone(event.tools)
-      const parts = previewParts(event.system, agentSystem)
+      const parts = previewParts(event.system, agentSystem, event.model.id)
       const core = parts.flatMap((part) => part.items ?? []).find((item) => item.key === coreInstructions)
       const previous = captured.get(event.sessionID)
       const history = await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
@@ -256,8 +267,8 @@ export default Plugin.define({
         const parts: Parts = []
         if (agent?.system) parts.push({ source: "agent system", text: agent.system, ...status(currentHash("base", agent.system)) })
         else {
-          const base = sameSelection && found?.parts[0]?.source === "built-in default" ? found.parts[0] : undefined
-          parts.push({ source: "built-in default", ...capturedFallback("base", base?.text) })
+          const base = sameSelection && found?.parts[0]?.source.startsWith("built-in default") ? found.parts[0] : undefined
+          parts.push({ source: builtinSource(model?.modelID), ...capturedFallback("base", base?.text) })
         }
         const instructionPart = found?.parts.find((part) => part.source === "instructions")
         const entryMap = new Map(entries?.map(({ key, value }) => {
